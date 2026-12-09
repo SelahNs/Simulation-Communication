@@ -1,0 +1,6 @@
+{
+  "name": "ECEG-3174 Communication Systems Simulator",
+  "description": "Browser-based communication systems laboratory and theory verification simulator for ECEG-3174 (Addis Ababa University).",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
