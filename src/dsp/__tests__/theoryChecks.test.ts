@@ -167,9 +167,136 @@ test('DSP library: complex envelope reconstruction, Welch PSD, Wiener-Khinchin, 
   assert.equal(checkAliasing(1000, 100000, 20000).meetsPassbandRecommendation, false);
 });
 
-test('Theory Check vectors implemented through Chunk 6 (41 checks: F1-F11, A1-A17 + A10b, N1-N7, N9, X1-X4)', () => {
+test('S2-10: full-clip complex-baseband audio chain across all 6 schemes (AM, DSB-SC, SSB, VSB, FM disc/PLL, PM)', async () => {
+  const { processAngleAudioBasebandChain, processAudioBasebandChain } = await import('../audio');
+  const { createDefaultChannelParams } = await import('../channel');
+  const fsHz = 22050;
+  const n = 11025; // 0.5 s multi-tone audio clip
+  const audio = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / fsHz;
+    audio[i] =
+      0.5 * Math.sin(2 * Math.PI * 440 * t) +
+      0.3 * Math.sin(2 * Math.PI * 880 * t + 0.4) +
+      0.2 * Math.cos(2 * Math.PI * 1320 * t);
+  }
+  const cleanCh = createDefaultChannelParams();
+  const baseTx = {
+    scheme: 'am' as const,
+    acV: 2.0,
+    fcHz: 60000,
+    amControlMode: 'mu' as const,
+    kaPerV: 0.6,
+    targetMu: 0.6,
+    sqA1: 1,
+    sqA2: 0.1,
+    dsbCarrierLeakageDb: Infinity,
+    ssbSideband: 'usb' as const,
+    ssbMethod: 'hilbert' as const,
+    ssbPhaseErrDeg: 0,
+    ssbGainErrDb: 0,
+    vsbMainSideband: 'usb' as const,
+    vsbVestigeHz: 500,
+    vsbRollOffShape: 'raised_cosine' as const,
+    vsbWithCarrier: false,
+    vsbCarrierScale: 1,
+  };
+  const envRx = {
+    type: 'envelope' as const,
+    rcUs: 160,
+    envelopeAutoRc: true,
+    loPhaseErrDeg: 0,
+    loFreqOffsetHz: 0,
+    incomingCarrierPhaseDeg: 0,
+    squaringInvert180: false,
+    loopNaturalFreqHz: 0,
+  };
+  const cohRx = { ...envRx, type: 'coherent' as const };
+
+  const amRes = processAudioBasebandChain(audio, fsHz, { ...baseTx, scheme: 'am' }, cleanCh, envRx);
+  const dsbRes = processAudioBasebandChain(audio, fsHz, { ...baseTx, scheme: 'dsb_sc' }, cleanCh, cohRx);
+  const ssbRes = processAudioBasebandChain(audio, fsHz, { ...baseTx, scheme: 'ssb' }, cleanCh, cohRx);
+  const vsbRes = processAudioBasebandChain(audio, fsHz, { ...baseTx, scheme: 'vsb' }, cleanCh, cohRx);
+
+  assert.ok(amRes.correlation > 0.99, `AM audio corr=${amRes.correlation}`);
+  assert.ok(dsbRes.correlation > 0.99, `DSB-SC audio corr=${dsbRes.correlation}`);
+  assert.ok(ssbRes.correlation > 0.99, `SSB audio corr=${ssbRes.correlation}`);
+  assert.ok(vsbRes.correlation > 0.99, `VSB audio corr=${vsbRes.correlation}`);
+
+  // FM Discriminator
+  const fmDisc = processAngleAudioBasebandChain(
+    audio,
+    fsHz,
+    { scheme: 'fm', acV: 2.0, fcHz: 60000, kfValue: 3500, kfUnit: 'hz_per_v', kpRadPerV: 2.5 },
+    cleanCh,
+    {
+      demodType: 'slope_diff',
+      useLimiter: true,
+      limiterThresholdV: 0.25,
+      slopeBtHz: 18000,
+      pllLoopBwHz: 4500,
+      pllKvHzPerV: 3500,
+    },
+  );
+  assert.ok(fmDisc.correlation > 0.98, `FM discriminator audio corr=${fmDisc.correlation}`);
+
+  // FM PLL
+  const fmPll = processAngleAudioBasebandChain(
+    audio,
+    fsHz,
+    { scheme: 'fm', acV: 2.0, fcHz: 60000, kfValue: 3500, kfUnit: 'hz_per_v', kpRadPerV: 2.5 },
+    cleanCh,
+    {
+      demodType: 'pll',
+      useLimiter: true,
+      limiterThresholdV: 0.25,
+      slopeBtHz: 18000,
+      pllLoopBwHz: 4500,
+      pllKvHzPerV: 3500,
+    },
+  );
+  assert.ok(fmPll.correlation > 0.95, `FM PLL audio corr=${fmPll.correlation}`);
+  assert.equal(fmPll.anglePllLocked, true, 'FM PLL should report locked on clean audio');
+
+  // PM Chain
+  const pmRes = processAngleAudioBasebandChain(
+    audio,
+    fsHz,
+    { scheme: 'pm', acV: 2.0, fcHz: 60000, kfValue: 3500, kfUnit: 'hz_per_v', kpRadPerV: 1.5 },
+    cleanCh,
+    {
+      demodType: 'pm_chain',
+      useLimiter: true,
+      limiterThresholdV: 0.25,
+      slopeBtHz: 18000,
+      pllLoopBwHz: 4500,
+      pllKvHzPerV: 3500,
+    },
+  );
+  assert.ok(pmRes.correlation > 0.98, `PM chain audio corr=${pmRes.correlation}`);
+
+  // Noisy FM audio produces finite measured SNR_out and SNR_pre
+  const noisyCh = { ...cleanCh, awgnEnabled: true, targetSnrPreDb: 22 };
+  const fmNoisy = processAngleAudioBasebandChain(
+    audio,
+    fsHz,
+    { scheme: 'fm', acV: 2.0, fcHz: 60000, kfValue: 3500, kfUnit: 'hz_per_v', kpRadPerV: 2.5 },
+    noisyCh,
+    {
+      demodType: 'slope_diff',
+      useLimiter: true,
+      limiterThresholdV: 0.25,
+      slopeBtHz: 18000,
+      pllLoopBwHz: 4500,
+      pllKvHzPerV: 3500,
+    },
+  );
+  assert.ok(fmNoisy.snrOutMeasuredDb !== null && fmNoisy.snrOutMeasuredDb > 12, `FM noisy SNR_out=${fmNoisy.snrOutMeasuredDb}`);
+});
+
+test('Theory Check vectors implemented through Step 2 Complete (56 checks: F1-F11, A1-A17 + A10b, B1-B10, N1-N7, N9, X1-X4, Y1-Y5)', () => {
   const rows = runImplementedTheoryChecks();
-  assert.equal(rows.length, 41);
+  assert.equal(rows.length, 56);
   for (const row of rows) {
     console.log(
       `[THEORY] ${row.id} | ${row.status} | expected: ${row.expected} | actual: ${row.actual} | diff: ${row.diff}`,

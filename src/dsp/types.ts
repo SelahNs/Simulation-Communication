@@ -19,11 +19,11 @@ export type SignalType =
 
 export type WindowType = 'rect' | 'hann' | 'hamming' | 'blackman';
 
-export type WorkspaceTab = 'modulation' | 'transforms' | 'theory';
+export type WorkspaceTab = 'modulation' | 'transforms' | 'tuner' | 'theory';
 
 export type SimulationMode = 'passband' | 'baseband';
 
-export type ModulationType = 'am' | 'dsb_sc' | 'ssb' | 'vsb';
+export type ModulationType = 'am' | 'dsb_sc' | 'ssb' | 'vsb' | 'fm' | 'pm';
 
 export type AmGeneratorModel = 'ideal' | 'square_law' | 'switching';
 
@@ -130,7 +130,7 @@ export type TestStatus = 'PASS' | 'FAIL' | 'NOT EXECUTED' | 'DEFERRED';
 
 export interface TheoryCheckRow {
   id: string;
-  group: 'F' | 'A' | 'B' | 'N' | 'X';
+  group: 'F' | 'A' | 'B' | 'N' | 'X' | 'Y';
   title: string;
   expected: string;
   actual: string;

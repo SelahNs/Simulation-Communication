@@ -9,6 +9,13 @@
  */
 
 import type {
+  AngleModScheme,
+  AngleModulatedMetrics,
+  AngleModulatorParams,
+  KfUnit,
+} from '../dsp/angleModulators';
+import { kfFromHzPerV, kfToHzPerV } from '../dsp/angleModulators';
+import type {
   AmControlMode,
   ModScheme,
   ModulatedMetrics,
@@ -18,36 +25,55 @@ import type {
   VsbRollOffShape,
 } from '../dsp/modulators';
 
+export type UnifiedTxScheme = ModScheme | AngleModScheme;
+
 interface TxPanelProps {
+  activeScheme: UnifiedTxScheme;
   params: ModulatorParams;
   metrics: ModulatedMetrics | null;
+  angleParams: AngleModulatorParams;
+  angleMetrics: AngleModulatedMetrics | null;
   wEstHz: number;
+  onSelectScheme: (scheme: UnifiedTxScheme) => void;
   onChange: (patch: Partial<ModulatorParams>) => void;
+  onAngleChange: (patch: Partial<AngleModulatorParams>) => void;
   onLoadPresetA4: () => void;
   onLoadPresetA5: () => void;
   onLoadPresetSsbErr: () => void;
   onLoadPresetVsb: () => void;
+  onLoadPresetFm: () => void;
+  onLoadPresetPm: () => void;
 }
 
-const EQUATION_BY_SCHEME: Record<ModScheme, string> = {
+const EQUATION_BY_SCHEME: Record<UnifiedTxScheme, string> = {
   am: 's(t) = Ac [1 + ka m(t)] cos(2 pi fc t)',
   square_law: 'v2 = a1 v1 + a2 v1^2 -> BPF around fc (ka = 2 a2 / a1)',
   switching: 'v2 = [m(t) + Ac cos(2 pi fc t)] g_p(t) -> BPF (ka = 4 / (pi Ac))',
   dsb_sc: 's(t) = Ac m(t) cos(2 pi fc t)',
   ssb: 's(t) = (Ac/2)[m(t) cos(2 pi fc t) -/+ m_hat(t) sin(2 pi fc t)]',
   vsb: 'S_VSB(f) = H_VSB(f) S_DSB(f) [+ Ac_c cos(2 pi fc t)]',
+  fm: 's(t) = Ac cos(2 pi fc t + 2 pi kf integral m(tau) dtau)',
+  pm: 's(t) = Ac cos(2 pi fc t + kp m(t))',
 };
 
 export function TxPanel({
+  activeScheme,
   params,
   metrics,
+  angleParams,
+  angleMetrics,
   wEstHz,
+  onSelectScheme,
   onChange,
+  onAngleChange,
   onLoadPresetA4,
   onLoadPresetA5,
   onLoadPresetSsbErr,
   onLoadPresetVsb,
+  onLoadPresetFm,
+  onLoadPresetPm,
 }: TxPanelProps) {
+  const isAngle = activeScheme === 'fm' || activeScheme === 'pm';
   const maxKaNoOvermod =
     metrics && metrics.messagePeakAbsV > 1e-12 ? 1 / metrics.messagePeakAbsV : null;
 
@@ -62,30 +88,38 @@ export function TxPanel({
           <h2 id="system-section-heading" className="text-sm font-semibold text-slate-900">
             2. System — Transmitter (Tx)
           </h2>
-          <p className="text-xs text-slate-500 font-mono">{EQUATION_BY_SCHEME[params.scheme]}</p>
+          <p className="text-xs text-slate-500 font-mono">{EQUATION_BY_SCHEME[activeScheme]}</p>
         </div>
       </div>
 
-      {/* Scheme Selector (all 6 Step 1 amplitude modulation models) */}
+      {/* Scheme Selector (Step 1 Amplitude + Step 2 Angle Modulation) */}
       <div>
         <label htmlFor="tx-scheme-select" className="block text-xs font-medium text-slate-700 mb-1">
           Modulation scheme
         </label>
         <select
           id="tx-scheme-select"
-          value={params.scheme}
-          onChange={(e) => onChange({ scheme: e.target.value as ModScheme })}
+          value={activeScheme}
+          onChange={(e) => onSelectScheme(e.target.value as UnifiedTxScheme)}
           className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
         >
-          <option value="am">Conventional AM (DSB-LC)</option>
-          <option value="square_law">Square-Law AM Modulator (Diode/FET + BPF)</option>
-          <option value="switching">Switching AM Modulator (g_p(t) + BPF)</option>
-          <option value="dsb_sc">DSB-SC (Suppressed Carrier)</option>
-          <option value="ssb">SSB-SC (Single Sideband — Hilbert / Filter)</option>
-          <option value="vsb">VSB (Vestigial Sideband — RC / Linear)</option>
+          <optgroup label="Step 1 — Amplitude Modulation">
+            <option value="am">Conventional AM (DSB-LC)</option>
+            <option value="square_law">Square-Law AM Modulator (Diode/FET + BPF)</option>
+            <option value="switching">Switching AM Modulator (g_p(t) + BPF)</option>
+            <option value="dsb_sc">DSB-SC (Suppressed Carrier)</option>
+            <option value="ssb">SSB-SC (Single Sideband — Hilbert / Filter)</option>
+            <option value="vsb">VSB (Vestigial Sideband — RC / Linear)</option>
+          </optgroup>
+          <optgroup label="Step 2 — Angle Modulation">
+            <option value="fm">FM (Frequency Modulation)</option>
+            <option value="pm">PM (Phase Modulation)</option>
+          </optgroup>
         </select>
         <p className="text-[11px] text-slate-500 mt-1">
-          Full Step 1 Tx -&gt; Channel (Atten / AWGN / LTI) -&gt; Rx signal chain active.
+          {isAngle
+            ? 'Step 2 Angle Modulation active (constant envelope, instantaneous f_i(t) & phi(t), duality & property demos).'
+            : 'Full Step 1 Tx -> Channel (Atten / AWGN / LTI) -> Rx signal chain active.'}
         </p>
       </div>
 
@@ -125,7 +159,7 @@ export function TxPanel({
       </div>
 
       {/* 1. Conventional AM controls */}
-      {params.scheme === 'am' && (
+      {!isAngle && params.scheme === 'am' && (
         <div className="space-y-3 pt-2 border-t border-slate-100">
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-slate-700">Control parameter</span>
@@ -251,7 +285,7 @@ export function TxPanel({
       )}
 
       {/* 2. Square-Law AM controls */}
-      {params.scheme === 'square_law' && (
+      {!isAngle && params.scheme === 'square_law' && (
         <div className="space-y-3 pt-2 border-t border-slate-100">
           <div>
             <div className="flex items-center justify-between text-xs mb-1">
@@ -315,7 +349,7 @@ export function TxPanel({
       )}
 
       {/* 3. Switching AM status */}
-      {params.scheme === 'switching' && metrics && (
+      {!isAngle && params.scheme === 'switching' && metrics && (
         <div className="space-y-2 pt-2 border-t border-slate-100">
           <div
             data-testid="switching-status"
@@ -339,7 +373,7 @@ export function TxPanel({
       )}
 
       {/* 4. DSB-SC carrier suppression */}
-      {params.scheme === 'dsb_sc' && (
+      {!isAngle && params.scheme === 'dsb_sc' && (
         <div className="space-y-2.5 pt-2 border-t border-slate-100">
           <div className="flex items-center justify-between text-xs">
             <label htmlFor="tx-dsb-leak" className="font-medium text-slate-700">
@@ -379,7 +413,7 @@ export function TxPanel({
       )}
 
       {/* 5. SSB controls (USB/LSB, Hilbert vs Ideal Filter, phase/gain imperfection) */}
-      {params.scheme === 'ssb' && (
+      {!isAngle && params.scheme === 'ssb' && (
         <div className="space-y-3 pt-2 border-t border-slate-100">
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-slate-700">Sideband</span>
@@ -548,7 +582,7 @@ export function TxPanel({
       )}
 
       {/* 6. VSB controls (raised-cosine vs linear ramp, fv, symmetry check, optional carrier) */}
-      {params.scheme === 'vsb' && (
+      {!isAngle && params.scheme === 'vsb' && (
         <div className="space-y-3 pt-2 border-t border-slate-100">
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-slate-700">Main sideband</span>
@@ -684,6 +718,174 @@ export function TxPanel({
         </div>
       )}
 
+      {/* 7. Step 2 FM controls (kf with Hz/V vs rad/s per V toggle per WARN-KF-UNITS) */}
+      {activeScheme === 'fm' && (
+        <div data-testid="tx-fm-controls" className="space-y-3 pt-2 border-t border-slate-100">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-700">kf unit (WARN-KF-UNITS)</span>
+            <div className="flex items-center border border-slate-200 rounded p-0.5 bg-slate-50">
+              {(['hz_per_v', 'rad_s_per_v'] as KfUnit[]).map((u) => (
+                <button
+                  key={u}
+                  type="button"
+                  onClick={() => {
+                    if (u === angleParams.kfUnit) return;
+                    const hzPerV = kfToHzPerV(angleParams.kfValue, angleParams.kfUnit);
+                    const converted = kfFromHzPerV(hzPerV, u);
+                    onAngleChange({
+                      kfUnit: u,
+                      kfValue: Number(converted.toFixed(u === 'rad_s_per_v' ? 1 : 2)),
+                    });
+                  }}
+                  className={`px-2 py-0.5 rounded font-medium whitespace-nowrap ${
+                    angleParams.kfUnit === u
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {u === 'hz_per_v' ? 'Hz/V' : 'rad/s per V'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between text-xs mb-1">
+              <label htmlFor="tx-fm-kf" className="font-medium text-slate-700">
+                Frequency sensitivity kf
+              </label>
+              <span className="font-mono tabular-nums text-slate-900">
+                {angleParams.kfValue.toFixed(angleParams.kfUnit === 'rad_s_per_v' ? 0 : 1)}{' '}
+                {angleParams.kfUnit === 'hz_per_v' ? 'Hz/V' : 'rad/s/V'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                id="tx-fm-kf"
+                type="range"
+                min={angleParams.kfUnit === 'hz_per_v' ? 100 : 628}
+                max={angleParams.kfUnit === 'hz_per_v' ? 25000 : 157080}
+                step={angleParams.kfUnit === 'hz_per_v' ? 100 : 500}
+                value={Math.min(
+                  angleParams.kfUnit === 'hz_per_v' ? 25000 : 157080,
+                  angleParams.kfValue,
+                )}
+                onChange={(e) => onAngleChange({ kfValue: Number(e.target.value) })}
+                className="flex-1 accent-blue-600"
+              />
+              <input
+                aria-label="Frequency sensitivity kf"
+                type="number"
+                min={1}
+                max={1000000}
+                step={angleParams.kfUnit === 'hz_per_v' ? 100 : 500}
+                value={angleParams.kfValue}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v) && v >= 0) onAngleChange({ kfValue: v });
+                }}
+                className="w-24 px-2 py-1 text-xs font-mono tabular-nums border border-slate-300 rounded text-right"
+              />
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-slate-500 mt-1">
+              Equivalent:{' '}
+              {kfToHzPerV(angleParams.kfValue, angleParams.kfUnit).toFixed(1)} Hz/V ={' '}
+              {(kfToHzPerV(angleParams.kfValue, angleParams.kfUnit) * 2 * Math.PI).toFixed(0)}{' '}
+              rad/s per V
+            </div>
+          </div>
+
+          {angleMetrics && (
+            <div
+              data-testid="fm-summary-box"
+              className={`p-2.5 rounded-md border text-xs font-mono tabular-nums space-y-1 ${
+                angleMetrics.sidebandFoldoverWarning
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-slate-50 border-slate-200 text-slate-800'
+              }`}
+            >
+              <div className="flex items-center justify-between font-medium">
+                <span>Df = {(angleMetrics.deltaFTheoryHz / 1000).toFixed(2)} kHz</span>
+                <span>
+                  beta_f = {angleMetrics.betaF?.toFixed(2) ?? '—'} · D ={' '}
+                  {angleMetrics.deviationRatioD.toFixed(2)}
+                </span>
+              </div>
+              <div className="text-[11px] opacity-90">
+                Peak phase = {angleMetrics.peakPhaseDevRad.toFixed(2)} rad (
+                {angleMetrics.peakPhaseDevDeg.toFixed(1)} deg) · Carson BT ={' '}
+                {(angleMetrics.carsonBwHz / 1000).toFixed(2)} kHz
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 8. Step 2 PM controls (kp rad/V) */}
+      {activeScheme === 'pm' && (
+        <div data-testid="tx-pm-controls" className="space-y-3 pt-2 border-t border-slate-100">
+          <div>
+            <div className="flex items-center justify-between text-xs mb-1">
+              <label htmlFor="tx-pm-kp" className="font-medium text-slate-700">
+                Phase sensitivity kp (rad/V)
+              </label>
+              <span className="font-mono tabular-nums text-slate-900">
+                {angleParams.kpRadPerV.toFixed(2)} rad/V
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                id="tx-pm-kp"
+                type="range"
+                min={0.1}
+                max={10}
+                step={0.1}
+                value={Math.min(10, angleParams.kpRadPerV)}
+                onChange={(e) => onAngleChange({ kpRadPerV: Number(e.target.value) })}
+                className="flex-1 accent-blue-600"
+              />
+              <input
+                aria-label="Phase sensitivity kp in rad/V"
+                type="number"
+                min={0.05}
+                max={50}
+                step={0.1}
+                value={angleParams.kpRadPerV}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v) && v >= 0) onAngleChange({ kpRadPerV: v });
+                }}
+                className="w-20 px-2 py-1 text-xs font-mono tabular-nums border border-slate-300 rounded text-right"
+              />
+            </div>
+          </div>
+
+          {angleMetrics && (
+            <div
+              data-testid="pm-summary-box"
+              className={`p-2.5 rounded-md border text-xs font-mono tabular-nums space-y-1 ${
+                angleMetrics.sidebandFoldoverWarning
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-slate-50 border-slate-200 text-slate-800'
+              }`}
+            >
+              <div className="flex items-center justify-between font-medium">
+                <span>beta_p = {angleMetrics.betaP?.toFixed(2) ?? '—'} rad</span>
+                <span>
+                  Df = {(angleMetrics.deltaFTheoryHz / 1000).toFixed(2)} kHz · D ={' '}
+                  {angleMetrics.deviationRatioD.toFixed(2)}
+                </span>
+              </div>
+              <div className="text-[11px] opacity-90">
+                Peak phase = {angleMetrics.peakPhaseDevRad.toFixed(2)} rad (
+                {angleMetrics.peakPhaseDevDeg.toFixed(1)} deg) · Carson BT ={' '}
+                {(angleMetrics.carsonBwHz / 1000).toFixed(2)} kHz
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Course test-vector presets */}
       <div className="pt-2 border-t border-slate-100 space-y-1.5 text-xs">
         <div className="text-slate-500">Course presets:</div>
@@ -715,6 +917,20 @@ export function TxPanel({
             className="px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors"
           >
             A14 VSB
+          </button>
+          <button
+            type="button"
+            onClick={onLoadPresetFm}
+            className="px-2 py-1 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition-colors"
+          >
+            FM (beta=5)
+          </button>
+          <button
+            type="button"
+            onClick={onLoadPresetPm}
+            className="px-2 py-1 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition-colors"
+          >
+            PM (kp=3)
           </button>
         </div>
       </div>

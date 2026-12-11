@@ -5,6 +5,37 @@
  */
 
 import {
+  applyLimiterAndBpf,
+  demodulatePllFm,
+  demodulatePmChain,
+  demodulateSlopeDiscriminator,
+} from './angleDemodulators';
+import {
+  compareZeroCrossingsAmVsAngle,
+  evaluateAngleNonlinearity,
+  evaluateConstantPowerSweep,
+  kfToHzPerV,
+  modulateAngle,
+  verifyFmPmDuality,
+} from './angleModulators';
+import {
+  analyzeMultitoneB6,
+  besselJ,
+  computeBesselSpectrum,
+  computeCarsonBandwidth,
+  computeFmBroadcastEfficiency,
+  computeFmVsPmBandwidthSweep,
+  computeN98Table,
+  findJ0Zeros,
+} from './besselBandwidth';
+import {
+  ARMSTRONG_B8_PRESET,
+  designArmstrongTransmitter,
+  phaseNoiseIncreaseDb,
+  simulateArmstrongMultiplierAndMixer,
+  simulatePhaseNoiseMultiplication,
+} from './fmGeneration';
+import {
   KT0_DBM_PER_HZ,
   TOLERANCE_CLOSED_FORM_PCT,
   TOLERANCE_SIMULATION_PCT,
@@ -2280,7 +2311,754 @@ export function runTestX4(): TheoryCheckRow {
   };
 }
 
-/** Run all Theory Check tests implemented through Chunk 6 (41 vectors: F1-F11, A1-A17 + A10b, N1-N7, N9, X1-X4). */
+/** Y1 (extra): FM & PM definitions (Df, beta_f, beta_p, D), kf unit toggle (WARN-KF-UNITS), and FM/PM duality. */
+export function runTestY1(): TheoryCheckRow {
+  const fsHz = 819200;
+  const n = 16384; // 20 ms -> exact integer cycles of 1 kHz & 60 kHz
+  const fmHz = 1000;
+  const fcHz = 60000;
+  const acV = 2.0;
+  const amV = 2.0;
+  const kfHzPerV = 2500; // Df = 2500 * 2 = 5000 Hz -> beta_f = 5.0
+  const kfRadPerSecPerV = 2 * Math.PI * kfHzPerV; // WARN-KF-UNITS equivalence
+  const kpRadPerV = 1.5; // beta_p = 1.5 * 2 = 3.0 rad -> Df_pm = beta_p * fm = 3000 Hz
+
+  const m = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    m[i] = amV * Math.cos((2 * Math.PI * fmHz * i) / fsHz);
+  }
+
+  const fmHzMode = modulateAngle(m, fsHz, fmHz, fmHz, {
+    scheme: 'fm',
+    acV,
+    fcHz,
+    kfValue: kfHzPerV,
+    kfUnit: 'hz_per_v',
+    kpRadPerV,
+  });
+  const fmRadMode = modulateAngle(m, fsHz, fmHz, fmHz, {
+    scheme: 'fm',
+    acV,
+    fcHz,
+    kfValue: kfRadPerSecPerV,
+    kfUnit: 'rad_s_per_v',
+    kpRadPerV,
+  });
+  const pmRes = modulateAngle(m, fsHz, fmHz, fmHz, {
+    scheme: 'pm',
+    acV,
+    fcHz,
+    kfValue: kfHzPerV,
+    kfUnit: 'hz_per_v',
+    kpRadPerV,
+  });
+  const duality = verifyFmPmDuality(m, fsHz, fmHz, fmHz, acV, fcHz, kfHzPerV, kpRadPerV);
+
+  const kfUnitRoundTripErr = relativeErrorPct(kfToHzPerV(kfRadPerSecPerV, 'rad_s_per_v'), kfHzPerV);
+  const fmDfErr = relativeErrorPct(fmHzMode.metrics.deltaFMeasuredHz, 5000);
+  const fmBetaErr = relativeErrorPct(fmHzMode.metrics.betaF ?? 0, 5.0);
+  const fmPeakPhiErr = relativeErrorPct(fmHzMode.metrics.peakPhaseDevRad, 5.0);
+  const fmRadModeDfErr = relativeErrorPct(fmRadMode.metrics.deltaFMeasuredHz, 5000);
+  const pmBetaErr = relativeErrorPct(pmRes.metrics.betaP ?? 0, 3.0);
+  const pmDfErr = relativeErrorPct(pmRes.metrics.deltaFMeasuredHz, 3000);
+  const maxFormulaErr = Math.max(
+    kfUnitRoundTripErr,
+    fmDfErr,
+    fmBetaErr,
+    fmPeakPhiErr,
+    fmRadModeDfErr,
+    pmBetaErr,
+    pmDfErr,
+  );
+  const maxDualityErrPct = Math.max(duality.fmEquivRmsDiffPct, duality.pmEquivRmsDiffPct);
+
+  const pass = maxFormulaErr <= TOLERANCE_CLOSED_FORM_PCT && maxDualityErrPct <= 0.5;
+
+  return {
+    id: 'Y1',
+    group: 'Y',
+    title: 'FM & PM deviation, beta_f/beta_p, kf Hz/V vs rad/s/V (WARN-KF-UNITS) & FM/PM duality',
+    expected:
+      'FM: Df=5.00 kHz, beta_f=5.00, peak phi=5.00 rad (Hz/V == rad/s/V); PM: beta_p=3.00 rad, Df=3.00 kHz; duality RMS diff < 0.5%',
+    actual: `FM: Df=${(fmHzMode.metrics.deltaFMeasuredHz / 1000).toFixed(3)} kHz (rad-mode ${(fmRadMode.metrics.deltaFMeasuredHz / 1000).toFixed(3)}), beta_f=${fmHzMode.metrics.betaF?.toFixed(3)}, phi=${fmHzMode.metrics.peakPhaseDevRad.toFixed(3)} rad; PM: beta_p=${pmRes.metrics.betaP?.toFixed(3)}, Df=${(pmRes.metrics.deltaFMeasuredHz / 1000).toFixed(3)} kHz; duality int+PM=${duality.fmEquivRmsDiffPct.toFixed(4)}%, diff+FM=${duality.pmEquivRmsDiffPct.toFixed(4)}%`,
+    diff: `max err ${maxFormulaErr.toFixed(3)}%, duality ${maxDualityErrPct.toFixed(4)}%`,
+    tolerance: '1% closed-form / 0.5% duality',
+    status: pass ? 'PASS' : 'FAIL',
+    methodNote: 'WARN-KF-UNITS: kf(rad/s/V) = 2*pi*kf(Hz/V); duality maps kp = 2*pi*kf.',
+  };
+}
+
+/** Y2 (extra): Angle properties — constant envelope & power Ps = Ac^2/2 across beta, superposition failure (intermod lines), AM vs FM zero crossings. */
+export function runTestY2(): TheoryCheckRow {
+  const fsHz = 819200;
+  const n = 16384; // 20 ms
+  const fcHz = 60000;
+  const acV = 2.0; // Ps_theory = Ac^2 / 2 = 2.000 W
+  const fmHz = 1000;
+
+  const powerRows = evaluateConstantPowerSweep(fsHz, n, fcHz, acV, fmHz, 'fm');
+  const maxPowerErrPct = Math.max(...powerRows.map((r) => r.powerErrPct));
+  const maxEnvRipplePct = Math.max(...powerRows.map((r) => r.envelopeRipplePct));
+
+  const nonlin = evaluateAngleNonlinearity(fsHz, n, fcHz, acV, 'fm', 2500, 2.0, 1000, 0.8, 2500, 0.8);
+
+  const m = new Float64Array(n);
+  for (let i = 0; i < n; i++) m[i] = Math.cos((2 * Math.PI * fmHz * i) / fsHz);
+  const fmSig = modulateAngle(m, fsHz, fmHz, fmHz, {
+    scheme: 'fm',
+    acV,
+    fcHz,
+    kfValue: 12000,
+    kfUnit: 'hz_per_v',
+    kpRadPerV: 2.0,
+  });
+  const zc = compareZeroCrossingsAmVsAngle(m, fmSig.samples, fsHz, fcHz, acV, fmHz, 120);
+
+  const pass =
+    maxPowerErrPct <= TOLERANCE_CLOSED_FORM_PCT &&
+    maxEnvRipplePct <= 0.5 &&
+    nonlin.superpositionRmsDiffPct > 25 &&
+    nonlin.actualIntermodSumAmpV > 0.1 &&
+    nonlin.linearIntermodSumAmpV < 0.01 &&
+    zc.amStats.peakToPeakSpreadPct < 2.0 &&
+    zc.angleStats.peakToPeakSpreadPct > 30.0;
+
+  return {
+    id: 'Y2',
+    group: 'Y',
+    title: 'Angle properties: constant Ps=Ac^2/2 & envelope, superposition failure (intermod), zero-crossing spread',
+    expected:
+      'Ps=2.000 W (+/-1%) & env ripple <0.5% for beta=0.2..5; nonlin RMS >25% with fc+f1+f2 intermod (>0.1 V vs <0.01 V linear); ZC spread AM <2% vs FM >30%',
+    actual: `max Ps err=${maxPowerErrPct.toFixed(3)}%, max env ripple=${maxEnvRipplePct.toFixed(3)}%; nonlin RMS=${nonlin.superpositionRmsDiffPct.toFixed(1)}%, intermod(fc+f1+f2)=${nonlin.actualIntermodSumAmpV.toFixed(3)} V vs ${nonlin.linearIntermodSumAmpV.toFixed(4)} V; ZC spread AM=${zc.amStats.peakToPeakSpreadPct.toFixed(2)}% vs FM=${zc.angleStats.peakToPeakSpreadPct.toFixed(1)}%`,
+    diff: `Ps err ${maxPowerErrPct.toFixed(3)}%, ripple ${maxEnvRipplePct.toFixed(3)}%`,
+    tolerance: '1% power / 0.5% env / qualitative demos',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/** B1: Pulse message m = +/-1 V pulses, kf = 1e5 Hz/V, kp = pi/2 rad/V, fc = 100 MHz (scaled 1000x in sim, ratios preserved). */
+export function runTestB1(): TheoryCheckRow {
+  const scale = 1000; // 100 MHz -> 100 kHz, 1e5 Hz/V -> 100 Hz/V (preserves Df/fc = 1e-3)
+  const fsSimHz = 1024000;
+  const n = 8192; // 8 ms -> 4 full 500 Hz bipolar pulses
+  const fcSimHz = 100e6 / scale; // 100 kHz
+  const kfSimHzPerV = 1e5 / scale; // 100 Hz/V
+  const kpRadPerV = Math.PI / 2;
+  const pulseFreqHz = 500;
+
+  const m = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / fsSimHz;
+    m[i] = Math.sin(2 * Math.PI * pulseFreqHz * t) >= 0 ? 1.0 : -1.0;
+  }
+
+  const fmRes = modulateAngle(m, fsSimHz, pulseFreqHz, pulseFreqHz, {
+    scheme: 'fm',
+    acV: 2.0,
+    fcHz: fcSimHz,
+    kfValue: kfSimHzPerV,
+    kfUnit: 'hz_per_v',
+    kpRadPerV,
+  });
+  const pmRes = modulateAngle(m, fsSimHz, pulseFreqHz, pulseFreqHz, {
+    scheme: 'pm',
+    acV: 2.0,
+    fcHz: fcSimHz,
+    kfValue: kfSimHzPerV,
+    kfUnit: 'hz_per_v',
+    kpRadPerV,
+  });
+
+  // Measure high/low FM instantaneous frequency states (scaled back by 1000x to real MHz)
+  let fHighSim = -Infinity;
+  let fLowSim = Infinity;
+  for (let i = 0; i < n; i++) {
+    if (fmRes.instFreqHz[i] > fHighSim) fHighSim = fmRes.instFreqHz[i];
+    if (fmRes.instFreqHz[i] < fLowSim) fLowSim = fmRes.instFreqHz[i];
+  }
+  const fHighMHz = (fHighSim * scale) / 1e6;
+  const fLowMHz = (fLowSim * scale) / 1e6;
+  const freqJumpKHz = ((fHighSim - fLowSim) * scale) / 1e3;
+
+  // Measure PM edge phase step (max |phi[i] - phi[i-1]| at pulse transitions) and dm/dt coeff kp/(2*pi)
+  let maxPmPhaseStepRad = 0;
+  for (let i = 1; i < n; i++) {
+    const step = Math.abs(pmRes.phaseDevRad[i] - pmRes.phaseDevRad[i - 1]);
+    if (step > maxPmPhaseStepRad) maxPmPhaseStepRad = step;
+  }
+  const pmDerivCoeff = kpRadPerV / (2 * Math.PI); // 0.25 = 1/4
+
+  const maxErrPct = Math.max(
+    relativeErrorPct(fHighMHz, 100.1),
+    relativeErrorPct(fLowMHz, 99.9),
+    relativeErrorPct(freqJumpKHz, 200.0),
+    relativeErrorPct(maxPmPhaseStepRad, Math.PI),
+    relativeErrorPct(pmDerivCoeff, 0.25),
+  );
+
+  return {
+    id: 'B1',
+    group: 'B',
+    title: 'Pulse +/-1 V FM & PM (kf=1e5 Hz/V, kp=pi/2 rad/V, fc=100 MHz scaled 1000x)',
+    expected:
+      'FM: 100.1 / 99.9 MHz, jump 200.0 kHz at edges; PM: fi = fc + (1/4) dm/dt, phase step pi = 3.1416 rad at edges',
+    actual: `FM: ${fHighMHz.toFixed(3)} / ${fLowMHz.toFixed(3)} MHz, jump ${freqJumpKHz.toFixed(1)} kHz; PM: coeff=${pmDerivCoeff.toFixed(4)} (1/4), edge step=${maxPmPhaseStepRad.toFixed(4)} rad`,
+    diff: `max err ${maxErrPct.toFixed(4)}%`,
+    tolerance: '1%',
+    status: maxErrPct <= TOLERANCE_CLOSED_FORM_PCT ? 'PASS' : 'FAIL',
+    methodNote: 'Simulated at 1000x scaled frequency (fc_sim=100 kHz, kf_sim=100 Hz/V) with exact Df/fc ratio preserved.',
+  };
+}
+
+/** B2: Tone FM (Df=5 kHz, fm=2 kHz -> beta=2.5, BT=14 kHz; Ax3 & fm=1 kHz -> Df=15 kHz, beta=15, BT=32 kHz) vs PM (beta_p=7.5 rad, Df=7.5 kHz, BT=17 kHz). */
+export function runTestB2(): TheoryCheckRow {
+  const fsHz = 1024000;
+  const n = 16384; // 16 ms -> exact integer cycles of 1 kHz & 2 kHz
+  const fcHz = 100000;
+  const acV = 2.0;
+
+  const makeTone = (ampV: number, fmHz: number) => {
+    const m = new Float64Array(n);
+    for (let i = 0; i < n; i++) m[i] = ampV * Math.cos((2 * Math.PI * fmHz * i) / fsHz);
+    return m;
+  };
+
+  // Case 1: FM Df = 5 kHz, fm = 2 kHz (A = 1 V, kf = 5000 Hz/V)
+  const fm1 = modulateAngle(makeTone(1.0, 2000), fsHz, 2000, 2000, {
+    scheme: 'fm',
+    acV,
+    fcHz,
+    kfValue: 5000,
+    kfUnit: 'hz_per_v',
+    kpRadPerV: 2.5,
+  });
+  // Case 2: FM amplitude x3 (A = 3 V) and fm = 1 kHz
+  const fm2 = modulateAngle(makeTone(3.0, 1000), fsHz, 1000, 1000, {
+    scheme: 'fm',
+    acV,
+    fcHz,
+    kfValue: 5000,
+    kfUnit: 'hz_per_v',
+    kpRadPerV: 2.5,
+  });
+  // Case 3: Same as PM (kp = 2.5 rad/V so initial beta_p = 2.5, then A x3 = 3 V & fm = 1 kHz)
+  const pm2 = modulateAngle(makeTone(3.0, 1000), fsHz, 1000, 1000, {
+    scheme: 'pm',
+    acV,
+    fcHz,
+    kfValue: 5000,
+    kfUnit: 'hz_per_v',
+    kpRadPerV: 2.5,
+  });
+
+  const maxErrPct = Math.max(
+    relativeErrorPct(fm1.metrics.betaF ?? 0, 2.5),
+    relativeErrorPct(fm1.metrics.carsonBwHz / 1000, 14.0),
+    relativeErrorPct(fm2.metrics.deltaFMeasuredHz / 1000, 15.0),
+    relativeErrorPct(fm2.metrics.betaF ?? 0, 15.0),
+    relativeErrorPct(fm2.metrics.carsonBwHz / 1000, 32.0),
+    relativeErrorPct(pm2.metrics.betaP ?? 0, 7.5),
+    relativeErrorPct(pm2.metrics.deltaFMeasuredHz / 1000, 7.5),
+    relativeErrorPct(pm2.metrics.carsonBwHz / 1000, 17.0),
+  );
+
+  return {
+    id: 'B2',
+    group: 'B',
+    title: 'Tone FM vs PM scaling (Df=5 kHz, fm=2 kHz -> Ax3, fm=1 kHz)',
+    expected:
+      'FM1: beta=2.5, BT=14 kHz; FM2(Ax3,1 kHz): Df=15 kHz, beta=15, BT=32 kHz; PM2: beta_p=7.5 rad, Df=7.5 kHz, BT=17 kHz',
+    actual: `FM1: beta=${fm1.metrics.betaF?.toFixed(2)}, BT=${(fm1.metrics.carsonBwHz / 1000).toFixed(1)} kHz; FM2: Df=${(fm2.metrics.deltaFMeasuredHz / 1000).toFixed(2)} kHz, beta=${fm2.metrics.betaF?.toFixed(2)}, BT=${(fm2.metrics.carsonBwHz / 1000).toFixed(1)} kHz; PM2: beta_p=${pm2.metrics.betaP?.toFixed(2)} rad, Df=${(pm2.metrics.deltaFMeasuredHz / 1000).toFixed(2)} kHz, BT=${(pm2.metrics.carsonBwHz / 1000).toFixed(1)} kHz`,
+    diff: `max err ${maxErrPct.toFixed(3)}%`,
+    tolerance: '1%',
+    status: maxErrPct <= TOLERANCE_CLOSED_FORM_PCT ? 'PASS' : 'FAIL',
+  };
+}
+
+/** B3: FM broadcast (Df=75 kHz, W=15 kHz -> D=5, BT=180 kHz, 200 kHz channel, 10 kHz guard) & Two-way radio (Df=2.5 & 5 kHz, W=3 kHz). */
+export function runTestB3(): TheoryCheckRow {
+  const bcast = computeCarsonBandwidth(75000, 15000);
+  const guardEachSideKhz = (200 - bcast.carsonBwHz / 1000) / 2;
+  const twoWayNarrow = computeCarsonBandwidth(2500, 3000);
+  const twoWayWide = computeCarsonBandwidth(5000, 3000);
+
+  const maxErrPct = Math.max(
+    relativeErrorPct(bcast.deviationRatioD, 5.0),
+    relativeErrorPct(bcast.carsonBwHz / 1000, 180.0),
+    relativeErrorPct(guardEachSideKhz, 10.0),
+    relativeErrorPct(twoWayNarrow.deviationRatioD, 2.5 / 3.0),
+    relativeErrorPct(twoWayNarrow.carsonBwHz / 1000, 11.0),
+    relativeErrorPct(twoWayWide.deviationRatioD, 5.0 / 3.0),
+    relativeErrorPct(twoWayWide.carsonBwHz / 1000, 16.0),
+  );
+
+  return {
+    id: 'B3',
+    group: 'B',
+    title: 'FM Broadcast (75/15 kHz) & Two-Way Radio (2.5/3 & 5/3 kHz) Carson Bandwidth',
+    expected:
+      'Broadcast: D=5.00, BT=180 kHz (200 kHz ch, 10 kHz guard); Two-way: D=0.83, BT=11 kHz (2.5 kHz) & D=1.67, BT=16 kHz (5 kHz)',
+    actual: `Broadcast: D=${bcast.deviationRatioD.toFixed(2)}, BT=${(bcast.carsonBwHz / 1000).toFixed(1)} kHz (guard ${guardEachSideKhz.toFixed(1)} kHz); Two-way: D=${twoWayNarrow.deviationRatioD.toFixed(2)}, BT=${(twoWayNarrow.carsonBwHz / 1000).toFixed(1)} kHz & D=${twoWayWide.deviationRatioD.toFixed(2)}, BT=${(twoWayWide.carsonBwHz / 1000).toFixed(1)} kHz`,
+    diff: `max err ${maxErrPct.toFixed(4)}%`,
+    tolerance: '1%',
+    status: maxErrPct <= TOLERANCE_CLOSED_FORM_PCT ? 'PASS' : 'FAIL',
+  };
+}
+
+/** B4: Bessel values J0/J1/J2(1), J0/J1(5), J0 zeros (2.405, 5.520, 8.654), sum(Jn^2)=1 & simulated spectrum line heights. */
+export function runTestB4(): TheoryCheckRow {
+  const j0_1 = besselJ(0, 1);
+  const j1_1 = besselJ(1, 1);
+  const j2_1 = besselJ(2, 1);
+  const j0_5 = besselJ(0, 5);
+  const j1_5 = besselJ(1, 5);
+  const zeros = findJ0Zeros(3);
+
+  const testBetas = [0.5, 1.0, 2.405, 5.0, 10.0];
+  let maxSumErrPct = 0;
+  for (const b of testBetas) {
+    const s = computeBesselSpectrum(b, 2.0, 60000, 1000, Math.ceil(b + 16));
+    maxSumErrPct = Math.max(maxSumErrPct, relativeErrorPct(s.sumJnSquared, 1.0));
+  }
+
+  // Verify simulated FM tone line heights match Ac * |Jn(beta)| at beta = 1 and beta = 5
+  const fsHz = 819200;
+  const n = 16384; // 20 ms -> exact bin alignment for 1 kHz & 60 kHz
+  const fcHz = 60000;
+  const fmHz = 1000;
+  const acV = 2.0;
+  const m = new Float64Array(n);
+  for (let i = 0; i < n; i++) m[i] = Math.cos((2 * Math.PI * fmHz * i) / fsHz);
+
+  const fmB1 = modulateAngle(m, fsHz, fmHz, fmHz, {
+    scheme: 'fm',
+    acV,
+    fcHz,
+    kfValue: 1000,
+    kfUnit: 'hz_per_v',
+    kpRadPerV: 1,
+  });
+  const fmB5 = modulateAngle(m, fsHz, fmHz, fmHz, {
+    scheme: 'fm',
+    acV,
+    fcHz,
+    kfValue: 5000,
+    kfUnit: 'hz_per_v',
+    kpRadPerV: 5,
+  });
+
+  const simErrPct = Math.max(
+    relativeErrorPct(measureToneAmplitudeAtFreq(fmB1.samples, fsHz, fcHz), acV * Math.abs(j0_1)),
+    relativeErrorPct(measureToneAmplitudeAtFreq(fmB1.samples, fsHz, fcHz + fmHz), acV * Math.abs(j1_1)),
+    relativeErrorPct(measureToneAmplitudeAtFreq(fmB1.samples, fsHz, fcHz + 2 * fmHz), acV * Math.abs(j2_1)),
+    relativeErrorPct(measureToneAmplitudeAtFreq(fmB5.samples, fsHz, fcHz), acV * Math.abs(j0_5)),
+    relativeErrorPct(measureToneAmplitudeAtFreq(fmB5.samples, fsHz, fcHz + fmHz), acV * Math.abs(j1_5)),
+  );
+
+  const formulaErrPct = Math.max(
+    relativeErrorPct(j0_1, 0.7652),
+    relativeErrorPct(j1_1, 0.4401),
+    relativeErrorPct(j2_1, 0.1149),
+    relativeErrorPct(j0_5, -0.1776),
+    relativeErrorPct(j1_5, -0.3276),
+    relativeErrorPct(zeros[0], 2.405),
+    relativeErrorPct(zeros[1], 5.520),
+    relativeErrorPct(zeros[2], 8.654),
+    maxSumErrPct,
+  );
+  const maxErrPct = Math.max(formulaErrPct, simErrPct);
+
+  return {
+    id: 'B4',
+    group: 'B',
+    title: 'Bessel Jn(beta) values, J0 carrier nulls, sum(Jn^2)=1 & simulated line heights',
+    expected:
+      'J0/1/2(1)=0.7652/0.4401/0.1149; J0/1(5)=-0.1776/-0.3276; nulls 2.405/5.520/8.654; sum Jn^2=1; sim lines match Ac|Jn|',
+    actual: `J(1)=${j0_1.toFixed(4)}/${j1_1.toFixed(4)}/${j2_1.toFixed(4)}; J(5)=${j0_5.toFixed(4)}/${j1_5.toFixed(4)}; nulls=${zeros.map((z) => z.toFixed(3)).join('/')}; sum err=${maxSumErrPct.toExponential(1)}%; sim line err=${simErrPct.toFixed(3)}%`,
+    diff: `max err ${maxErrPct.toFixed(3)}%`,
+    tolerance: '1%',
+    status: maxErrPct <= TOLERANCE_CLOSED_FORM_PCT ? 'PASS' : 'FAIL',
+    methodNote: 'WARN-BESSEL-LABEL: (beta/2)^n/n! is the small-beta approximation (slide mislabels it "large beta").',
+  };
+}
+
+/** B5: N98 exact from Bessel power vs floor(beta) + 1 for beta = 0.5, 1, 2, 5, 10 => 1, 2, 3, 6, 11; BT = 2, 4, 6, 12, 22 fm. */
+export function runTestB5(): TheoryCheckRow {
+  const rows = computeN98Table([0.5, 1, 2, 5, 10]);
+  const expectedN = [1, 2, 3, 6, 11];
+  const expectedBt = [2, 4, 6, 12, 22];
+
+  const exactMatch = rows.every(
+    (r, idx) =>
+      r.n98Exact === expectedN[idx] &&
+      r.nFloorPlus1 === expectedN[idx] &&
+      r.btN98OverFm === expectedBt[idx] &&
+      r.powerInN98Pct >= 98.0,
+  );
+
+  return {
+    id: 'B5',
+    group: 'B',
+    title: 'N98 exact (from Bessel 98% power) vs floor(beta) + 1 table',
+    expected: 'beta = 0.5, 1, 2, 5, 10 -> N98 = 1, 2, 3, 6, 11 (matches floor+1); BT/fm = 2, 4, 6, 12, 22',
+    actual: `N98 = ${rows.map((r) => r.n98Exact).join(', ')} (floor+1 = ${rows.map((r) => r.nFloorPlus1).join(', ')}); BT/fm = ${rows.map((r) => r.btN98OverFm).join(', ')}`,
+    diff: exactMatch ? '0 mismatch (exact)' : 'mismatch',
+    tolerance: 'exact integer match',
+    status: exactMatch ? 'PASS' : 'FAIL',
+  };
+}
+
+/** B6: Multitone s = 10 cos(wc t + 4 sin(1000 pi t) * 2 sin(2000 pi t)) = 10 cos(wc t + 4[cos 1000 pi t - cos 3000 pi t]). */
+export function runTestB6(): TheoryCheckRow {
+  const res = analyzeMultitoneB6(819200, 16384, 100000);
+  const maxErrPct = Math.max(
+    relativeErrorPct(res.psMeasuredWatt, 50.0),
+    relativeErrorPct(res.maxPhaseMeasuredRad, 6.1584),
+    relativeErrorPct(res.deltaFMeasuredHz / 1000, 8.0),
+    relativeErrorPct(res.wHz / 1000, 1.5),
+    relativeErrorPct(res.carsonBtHz / 1000, 19.0),
+    relativeErrorPct(res.carsonBtX4FmHz / 1000, 28.0),
+    relativeErrorPct(res.carsonBtX4PmHz / 1000, 76.0),
+  );
+  const pass = maxErrPct <= TOLERANCE_CLOSED_FORM_PCT && res.identityRmsDiff < 1e-11;
+
+  return {
+    id: 'B6',
+    group: 'B',
+    title: 'Multitone 10 cos(wc t + 4[cos 1000 pi t - cos 3000 pi t]), fc=1 MHz & x4 freq scaling',
+    expected:
+      'Ps=50.0 W, max|phi|=6.158 rad (at cos=1/sqrt3), Df=8.0 kHz, W=1.5 kHz, BT=19.0 kHz; freq x4: FM BT=28.0 kHz, PM BT=76.0 kHz',
+    actual: `Ps=${res.psMeasuredWatt.toFixed(2)} W, max|phi|=${res.maxPhaseMeasuredRad.toFixed(3)} rad, Df=${(res.deltaFMeasuredHz / 1000).toFixed(2)} kHz, W=${(res.wHz / 1000).toFixed(1)} kHz, BT=${(res.carsonBtHz / 1000).toFixed(1)} kHz; x4: FM=${(res.carsonBtX4FmHz / 1000).toFixed(1)} kHz, PM=${(res.carsonBtX4PmHz / 1000).toFixed(1)} kHz (id diff=${res.identityRmsDiff.toExponential(1)})`,
+    diff: `max err ${maxErrPct.toFixed(3)}%`,
+    tolerance: '1%',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/** B7: FM vs PM bandwidth vs fm (Df = 75 kHz fixed vs beta_p = 5 fixed, fm = 0.5-15 kHz). */
+export function runTestB7(): TheoryCheckRow {
+  const sw = computeFmVsPmBandwidthSweep(75000, 5.0, 500, 15000, 60);
+  const maxErrPct = Math.max(
+    relativeErrorPct(sw.fmAtMinKhz, 151.0),
+    relativeErrorPct(sw.fmAtMaxKhz, 180.0),
+    relativeErrorPct(sw.pmAtMinKhz, 6.0),
+    relativeErrorPct(sw.pmAtMaxKhz, 180.0),
+  );
+
+  return {
+    id: 'B7',
+    group: 'B',
+    title: 'FM vs PM Carson bandwidth vs fm (Df=75 kHz fixed vs beta_p=5 fixed, fm 0.5-15 kHz)',
+    expected: 'Both 180.0 kHz at fm=15 kHz; FM 151.0-180.0 kHz; PM 6.0-180.0 kHz',
+    actual: `FM: ${sw.fmAtMinKhz.toFixed(1)}-${sw.fmAtMaxKhz.toFixed(1)} kHz; PM: ${sw.pmAtMinKhz.toFixed(1)}-${sw.pmAtMaxKhz.toFixed(1)} kHz (meet at ${sw.fmAtMaxKhz.toFixed(1)} kHz @ 15 kHz)`,
+    diff: `max err ${maxErrPct.toFixed(4)}%`,
+    tolerance: '1%',
+    status: maxErrPct <= TOLERANCE_CLOSED_FORM_PCT ? 'PASS' : 'FAIL',
+  };
+}
+
+/**
+ * B8: Armstrong 96 MHz: f1=200 kHz, beta1=0.2 at 50 Hz (Df1=10 Hz),
+ * x75 (3x5x5) -> 15 MHz, 750 Hz; mixer LO 14.04 MHz (difference) -> 0.96 MHz;
+ * x100 (4x5x5) -> 96 MHz, 75 kHz, beta=5 at 15 kHz; N=7500=75x100;
+ * legacy beta1=0.02 at 15 kHz => 6 at 50 Hz (not narrowband).
+ */
+export function runTestB8(): TheoryCheckRow {
+  const des = designArmstrongTransmitter(ARMSTRONG_B8_PRESET);
+  const sim = simulateArmstrongMultiplierAndMixer();
+
+  const st1 = des.stages[1]; // x75 -> 15 MHz, 750 Hz
+  const st2 = des.stages[2]; // mixer LO 14.04 MHz -> 0.96 MHz, 750 Hz
+  const st3 = des.stages[3]; // x100 -> 96 MHz, 75 kHz, beta=5 @ 15 kHz
+
+  const errs = [
+    relativeErrorPct(des.df1Hz, 10),
+    relativeErrorPct(st1.carrierHz, 15e6),
+    relativeErrorPct(st1.dfHz, 750),
+    relativeErrorPct(des.fLoHz, 14.04e6),
+    relativeErrorPct(st2.carrierHz, 0.96e6),
+    relativeErrorPct(st2.dfHz, 750),
+    relativeErrorPct(st3.carrierHz, 96e6),
+    relativeErrorPct(st3.dfHz, 75e3),
+    relativeErrorPct(des.finalBetaAtFmHigh, 5.0),
+    relativeErrorPct(des.nTotalActual, 7500),
+    relativeErrorPct(des.legacyComparison.legacyBetaAtFmLow, 6.0),
+  ];
+  const maxFormulaErrPct = Math.max(...errs);
+
+  // Scaled passband simulation check (f1=8 kHz -> x3 -> Mix LO 16 kHz -> x5 => 40 kHz, Df=1536 Hz)
+  const simFcErrPct = relativeErrorPct(sim.measuredFcOutHz, sim.expectedFcOutHz);
+  const simDfErrPct = relativeErrorPct(sim.measuredDfOutHz, sim.expectedDfOutHz);
+  const simMixDfErrPct = relativeErrorPct(sim.measuredDf3Hz, sim.measuredDf2Hz);
+
+  const pass =
+    maxFormulaErrPct <= TOLERANCE_CLOSED_FORM_PCT &&
+    simFcErrPct <= 0.5 &&
+    simDfErrPct <= TOLERANCE_SIMULATION_PCT &&
+    simMixDfErrPct <= 1.0 &&
+    des.isBeta1NarrowbandSafe &&
+    !des.legacyComparison.isNarrowbandValid &&
+    des.arctanDistortionAtBeta1.thdPct < 0.5 &&
+    des.legacyComparison.arctanThdAtFmLowPct > 20;
+
+  return {
+    id: 'B8',
+    group: 'B',
+    title: 'Armstrong 96 MHz (x75, LO 14.04 MHz, x100, N=7500) & legacy beta1=0.02 @ 15 kHz',
+    expected:
+      'Df1=10 Hz; x75->15 MHz/750 Hz; LO 14.04 MHz->0.96 MHz; x100->96 MHz/75 kHz (beta=5 @ 15 kHz, N=7500); legacy=6.0 @ 50 Hz (not NB); sim Df x15',
+    actual: `Df1=${des.df1Hz.toFixed(0)} Hz; x75(${st1.factorization})->${(st1.carrierHz / 1e6).toFixed(1)} MHz/${st1.dfHz.toFixed(0)} Hz; LO=${(des.fLoHz / 1e6).toFixed(2)} MHz->${(st2.carrierHz / 1e6).toFixed(2)} MHz; x100(${st3.factorization})->${(st3.carrierHz / 1e6).toFixed(1)} MHz/${(st3.dfHz / 1e3).toFixed(1)} kHz (beta=${des.finalBetaAtFmHigh.toFixed(2)}, N=${des.nTotalActual}); legacy=${des.legacyComparison.legacyBetaAtFmLow.toFixed(1)} (THD ${des.legacyComparison.arctanThdAtFmLowPct.toFixed(1)}% vs ${des.arctanDistortionAtBeta1.thdPct.toFixed(2)}%); sim Df err=${simDfErrPct.toFixed(2)}%`,
+    diff: `formula err ${maxFormulaErrPct.toFixed(4)}%, sim Df err ${simDfErrPct.toFixed(2)}%`,
+    tolerance: '1% closed-form / 3% sim',
+    status: pass ? 'PASS' : 'FAIL',
+    methodNote: 'WARN-ARMSTRONG-LEGACY: Always design beta1 <= 0.2-0.3 at the lowest fm (50 Hz), never at 15 kHz.',
+  };
+}
+
+/** B9: Phase noise multiplication: x75 => +37.5 dB; x7500 => +77.5 dB (20 log10 N) + simulated x5 check. */
+export function runTestB9(): TheoryCheckRow {
+  const pn75Db = phaseNoiseIncreaseDb(75); // 37.5012 dB
+  const pn7500Db = phaseNoiseIncreaseDb(7500); // 77.5012 dB
+  const simX5 = simulatePhaseNoiseMultiplication(5); // theory +13.9794 dB
+
+  const diff75Db = Math.abs(pn75Db - 37.5);
+  const diff7500Db = Math.abs(pn7500Db - 77.5);
+  const simDiffDb = Math.abs(simX5.measuredIncreaseDb - simX5.theoryIncreaseDb);
+  const pass = diff75Db <= 0.05 && diff7500Db <= 0.05 && simDiffDb <= 0.35;
+
+  return {
+    id: 'B9',
+    group: 'B',
+    title: 'Frequency-multiplier phase noise increase: 20 log10(N) (x75, x7500 & sim x5)',
+    expected: 'x75 => +37.5 dB; x7500 => +77.5 dB; sim x5 => +13.98 dB',
+    actual: `x75: +${pn75Db.toFixed(2)} dB; x7500: +${pn7500Db.toFixed(2)} dB; sim x5: +${simX5.measuredIncreaseDb.toFixed(2)} dB (th +${simX5.theoryIncreaseDb.toFixed(2)} dB)`,
+    diff: `formula max ${Math.max(diff75Db, diff7500Db).toFixed(3)} dB, sim ${simDiffDb.toFixed(2)} dB`,
+    tolerance: '0.05 dB formula / 0.35 dB sim',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/** B10: FM broadcast band efficiency: 103 channels x 15 kHz / 21 MHz (87.5-108.5 MHz) = 7.4%. */
+export function runTestB10(): TheoryCheckRow {
+  const eff = computeFmBroadcastEfficiency(103, 15000, 87.5e6, 108.5e6);
+  const expectedPct = (103 * 15000) / 21e6 * 100; // 7.35714% (~7.4%)
+  const diffPctPts = Math.abs(eff.efficiencyPct - 7.35714);
+
+  return {
+    id: 'B10',
+    group: 'B',
+    title: 'FM broadcast band spectral efficiency (103 ch x 15 kHz / 21 MHz, 87.5-108.5 MHz)',
+    expected: `7.4% (${expectedPct.toFixed(2)}%)`,
+    actual: `${eff.efficiencyPct.toFixed(2)}% (${eff.efficiencyPct.toFixed(1)}%)`,
+    diff: `${diffPctPts.toFixed(4)} % pts`,
+    tolerance: '0.1 % pts',
+    status: diffPctPts <= 0.1 ? 'PASS' : 'FAIL',
+    methodNote: 'Computed here as 103 * 15 kHz / 21 MHz = 7.36% (7.4%); confirm instructor intended channel count.',
+  };
+}
+
+/**
+ * Y3 (Extra — S2-07): Slope-detector condition (2*kf*|m|max)/BT < 1 & PM demodulator chain.
+ * Verifies linear-slope BPF recovers cleanly when ratio = 0.625 < 1, distorts when ratio = 1.25 > 1,
+ * and PM demodulator chain (diff -> env -> DC block -> integrate) recovers m(t) cleanly.
+ */
+export function runTestY3(): TheoryCheckRow {
+  const fsHz = 262_144;
+  const n = 16_384;
+  const fcHz = 40_000;
+  const fmHz = 1_024;
+  const m = new Float64Array(n);
+  for (let i = 0; i < n; i++) m[i] = Math.cos((2 * Math.PI * fmHz * i) / fsHz);
+
+  // Case 1: Df = 5 kHz, BT = 16 kHz -> ratio = 10 / 16 = 0.625 < 1 (clean)
+  const fmOk = modulateAngle(m, fsHz, fmHz, fmHz, {
+    scheme: 'fm',
+    acV: 2.0,
+    fcHz,
+    kfValue: 5_000,
+    kfUnit: 'hz_per_v',
+    kpRadPerV: 3.0,
+  });
+  const slopeOk = demodulateSlopeDiscriminator(fmOk.samples, m, fsHz, fcHz, 5_000, fmHz, {
+    model: 'linear_slope_bpf',
+    btHz: 16_000,
+    useLimiter: true,
+  });
+
+  // Case 2: Df = 10 kHz, BT = 16 kHz -> ratio = 20 / 16 = 1.25 > 1 (clips/folds over peak!)
+  const fmClip = modulateAngle(m, fsHz, fmHz, fmHz, {
+    scheme: 'fm',
+    acV: 2.0,
+    fcHz,
+    kfValue: 10_000,
+    kfUnit: 'hz_per_v',
+    kpRadPerV: 3.0,
+  });
+  const slopeClip = demodulateSlopeDiscriminator(fmClip.samples, m, fsHz, fcHz, 10_000, fmHz, {
+    model: 'linear_slope_bpf',
+    btHz: 16_000,
+    useLimiter: true,
+  });
+
+  // Case 3: PM demodulator chain (kp = 2.5 rad/V)
+  const pmMod = modulateAngle(m, fsHz, fmHz, fmHz, {
+    scheme: 'pm',
+    acV: 2.0,
+    fcHz,
+    kfValue: 5_000,
+    kfUnit: 'hz_per_v',
+    kpRadPerV: 2.5,
+  });
+  const pmDem = demodulatePmChain(pmMod.samples, m, fsHz, fcHz, 2.5, fmHz, true);
+
+  const pass =
+    slopeOk.conditionSatisfied &&
+    Math.abs(slopeOk.slopeConditionRatio - 0.625) < 0.01 &&
+    slopeOk.rmsErrorPct <= 3.0 &&
+    slopeOk.correlation >= 0.995 &&
+    !slopeClip.conditionSatisfied &&
+    Math.abs(slopeClip.slopeConditionRatio - 1.25) < 0.01 &&
+    slopeClip.rmsErrorPct >= 15.0 &&
+    pmDem.rmsErrorPct <= 3.0 &&
+    pmDem.correlation >= 0.995;
+
+  return {
+    id: 'Y3',
+    group: 'Y',
+    title: 'Slope-detector condition (2 kf |m|max)/BT < 1 & PM demodulator chain',
+    expected:
+      'Ratio 0.625 (<1): RMS err < 3% (r>0.995); Ratio 1.25 (>1): clip distortion > 15%; PM chain: RMS err < 3% (r>0.995)',
+    actual: `OK(0.625): err=${slopeOk.rmsErrorPct.toFixed(2)}% (r=${slopeOk.correlation.toFixed(4)}); Clip(1.25): err=${slopeClip.rmsErrorPct.toFixed(1)}% (r=${slopeClip.correlation.toFixed(3)}); PM chain: err=${pmDem.rmsErrorPct.toFixed(2)}% (r=${pmDem.correlation.toFixed(4)})`,
+    diff: `OK err ${slopeOk.rmsErrorPct.toFixed(2)}%, PM err ${pmDem.rmsErrorPct.toFixed(2)}%`,
+    tolerance: '3% linear / >15% clip',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/**
+ * Y4 (Extra — S2-07): PLL FM demodulator tracking v(t) = (kf / kv) * m(t).
+ * Tests locked tracking at two distinct VCO sensitivities (kv=2.5 kHz/V -> gain 2.00;
+ * kv=10 kHz/V -> gain 0.50) and verifies small-angle phase detector e(t) ~ sin(phi1 - phi2).
+ */
+export function runTestY4(): TheoryCheckRow {
+  const fsHz = 262_144;
+  const n = 16_384;
+  const fcHz = 50_000;
+  const fmHz = 1_024;
+  const kfHzPerV = 5_000;
+  const m = new Float64Array(n);
+  for (let i = 0; i < n; i++) m[i] = Math.cos((2 * Math.PI * fmHz * i) / fsHz);
+
+  const fmMod = modulateAngle(m, fsHz, fmHz, fmHz, {
+    scheme: 'fm',
+    acV: 2.0,
+    fcHz,
+    kfValue: kfHzPerV,
+    kfUnit: 'hz_per_v',
+    kpRadPerV: 3.0,
+  });
+
+  // Test 1: kv = 2.5 kHz/V -> expected v(t) = 2.00 * m(t)
+  const pll2x = demodulatePllFm(fmMod.samples, m, fsHz, fcHz, kfHzPerV, fmHz, {
+    kvHzPerV: 2_500,
+    loopBandwidthHz: 10_000,
+    useLimiter: true,
+  });
+
+  // Test 2: kv = 10 kHz/V -> expected v(t) = 0.50 * m(t)
+  const pllHalf = demodulatePllFm(fmMod.samples, m, fsHz, fcHz, kfHzPerV, fmHz, {
+    kvHzPerV: 10_000,
+    loopBandwidthHz: 10_000,
+    useLimiter: true,
+  });
+
+  const gainErr2xPct = relativeErrorPct(pll2x.measuredGainRatio, 2.0);
+  const gainErrHalfPct = relativeErrorPct(pllHalf.measuredGainRatio, 0.5);
+  const maxGainErrPct = Math.max(gainErr2xPct, gainErrHalfPct);
+  const maxRmsErrPct = Math.max(pll2x.rmsErrorVsTheoryPct, pllHalf.rmsErrorVsTheoryPct);
+
+  const pass =
+    pll2x.isLocked &&
+    pllHalf.isLocked &&
+    maxGainErrPct <= 2.5 &&
+    maxRmsErrPct <= 3.0 &&
+    pll2x.correlation >= 0.995 &&
+    pllHalf.correlation >= 0.995;
+
+  return {
+    id: 'Y4',
+    group: 'Y',
+    title: 'PLL FM demodulator lock & scaling v(t) = (kf / kv) m(t)',
+    expected:
+      'Both locked; kv=2.5k -> v/m = 2.00; kv=10k -> v/m = 0.50; tracking RMS err < 3% (r > 0.995)',
+    actual: `kv=2.5k: LOCK=${pll2x.isLocked}, v/m=${pll2x.measuredGainRatio.toFixed(3)}, err=${pll2x.rmsErrorVsTheoryPct.toFixed(2)}% (phi=${pll2x.rmsSteadyPhaseErrorDeg.toFixed(1)} deg); kv=10k: v/m=${pllHalf.measuredGainRatio.toFixed(3)}, err=${pllHalf.rmsErrorVsTheoryPct.toFixed(2)}%`,
+    diff: `gain err ${maxGainErrPct.toFixed(2)}%, RMS err ${maxRmsErrPct.toFixed(2)}%`,
+    tolerance: '2.5% gain / 3% RMS',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/**
+ * Y5 (Extra — S2-07): Hard Limiter + BPF AM amplitude-noise removal, odd harmonics & threshold.
+ * Injects 40% AM ripple onto FM (fc=20 kHz, fs=262.144 kHz): above threshold strips AM ripple to <1.5%
+ * (>25 dB suppression) and BPF strips 3*fc odd harmonic (>50 dB); below threshold AM ripple stays >30%.
+ */
+export function runTestY5(): TheoryCheckRow {
+  const fsHz = 262_144;
+  const n = 8_192;
+  const fcHz = 20_000;
+  const fmHz = 1_024;
+  const sig = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const ti = i / fsHz;
+    sig[i] = 1.0 * Math.cos(2 * Math.PI * fcHz * ti + 2.5 * Math.sin(2 * Math.PI * fmHz * ti));
+  }
+
+  // Above threshold: Ac = 1.0 V >> V_th = 0.15 V
+  const above = applyLimiterAndBpf(sig, fsHz, fcHz, {
+    thresholdV: 0.15,
+    clipLevelV: 1.0,
+    injectAmRippleDepth: 0.4,
+    injectAmRippleFreqHz: 512,
+    inputGain: 1.0,
+    bpfBandwidthHz: 14_000,
+  });
+
+  // Below threshold: Ac = 0.08 V < V_th = 0.20 V -> linear region, fails to limit!
+  const below = applyLimiterAndBpf(sig, fsHz, fcHz, {
+    thresholdV: 0.2,
+    clipLevelV: 1.0,
+    injectAmRippleDepth: 0.4,
+    injectAmRippleFreqHz: 512,
+    inputGain: 0.08,
+    bpfBandwidthHz: 14_000,
+  });
+
+  const pass =
+    above.isAboveThreshold &&
+    above.inputRipplePct >= 35 &&
+    above.outputRipplePct <= 1.5 &&
+    above.amSuppressionDb >= 25 &&
+    above.h3PreBpfDbc > -14 &&
+    above.h3PreBpfDbc < -6 &&
+    above.h3PostBpfDbc <= -50 &&
+    !below.isAboveThreshold &&
+    below.outputRipplePct >= 30;
+
+  return {
+    id: 'Y5',
+    group: 'Y',
+    title: 'Hard Limiter + BPF: AM-noise stripping, odd harmonics (3fc/5fc) & input threshold',
+    expected:
+      'Above th: 40% AM -> <1.5% (>25 dB supp), 3fc ~ -9.5 dBc pre-BPF / <-50 dBc post-BPF; Below th: AM >30% (unstripped)',
+    actual: `Above th: ${above.inputRipplePct.toFixed(1)}% -> ${above.outputRipplePct.toFixed(2)}% (${above.amSuppressionDb.toFixed(1)} dB), 3fc pre=${above.h3PreBpfDbc.toFixed(1)} / post=${above.h3PostBpfDbc.toFixed(1)} dBc; Below th: ${below.outputRipplePct.toFixed(1)}%`,
+    diff: `residual AM ${above.outputRipplePct.toFixed(2)}%, 3fc rej ${Math.abs(above.h3PostBpfDbc).toFixed(0)} dB`,
+    tolerance: '<1.5% AM / >25 dB supp / >50 dB 3fc rej',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/** Run all Theory Check tests implemented through Step 2 Chunk 4 (56 vectors: F1-F11, A1-A17 + A10b, B1-B10, N1-N7, N9, X1-X4, Y1-Y5). */
 export function runImplementedTheoryChecks(): TheoryCheckRow[] {
   return [
     runTestF1(),
@@ -2312,6 +3090,16 @@ export function runImplementedTheoryChecks(): TheoryCheckRow[] {
     runTestA15(),
     runTestA16(),
     runTestA17(),
+    runTestB1(),
+    runTestB2(),
+    runTestB3(),
+    runTestB4(),
+    runTestB5(),
+    runTestB6(),
+    runTestB7(),
+    runTestB8(),
+    runTestB9(),
+    runTestB10(),
     runTestN1(),
     runTestN2(),
     runTestN3(),
@@ -2324,5 +3112,10 @@ export function runImplementedTheoryChecks(): TheoryCheckRow[] {
     runTestX2(),
     runTestX3(),
     runTestX4(),
+    runTestY1(),
+    runTestY2(),
+    runTestY3(),
+    runTestY4(),
+    runTestY5(),
   ];
 }

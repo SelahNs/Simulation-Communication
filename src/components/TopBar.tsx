@@ -15,6 +15,7 @@ interface TopBarProps {
 const NAV_TABS: Array<{ id: WorkspaceTab; label: string }> = [
   { id: 'modulation', label: 'Modulation Lab' },
   { id: 'transforms', label: 'Transforms Lab' },
+  { id: 'tuner', label: 'Tuner Lab' },
   { id: 'theory', label: 'Theory Check' },
 ];
 

@@ -10,10 +10,11 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import type { AngleModScheme } from '../dsp/angleModulators';
 import type { ModScheme } from '../dsp/modulators';
 
 interface PhasorPlotProps {
-  scheme: ModScheme;
+  scheme: ModScheme | AngleModScheme;
   iEnv: Float64Array;
   qEnv: Float64Array;
   carrierAmpV: number;
@@ -165,11 +166,19 @@ export function PhasorPlot({
     }
     ctx.stroke();
 
+    const isAngleScheme = scheme === 'fm' || scheme === 'pm';
     const isComplexQuadrature = maxAbsQ > maxExtent * 0.03;
     ctx.font = '10px "IBM Plex Mono", ui-monospace, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    if (isComplexQuadrature) {
+    if (isAngleScheme) {
+      ctx.fillStyle = '#1D4ED8';
+      ctx.fillText(
+        'Constant-envelope arc/circle (abs = Ac)',
+        p1.cx,
+        p1.cy + p1.radius + 8,
+      );
+    } else if (isComplexQuadrature) {
       ctx.fillStyle = '#1D4ED8';
       ctx.fillText(
         scheme === 'ssb'
@@ -212,16 +221,16 @@ export function PhasorPlot({
       drawArrow(p2.cx, p2.cy, carrTipX, carrTipY, '#1D4ED8', 2.4);
     }
 
-    // USB vector (+theta, teal)
+    // USB vector (+theta, teal) and LSB vector (-theta, purple; inverted sign J_{-1} = -J_1 for FM/PM)
+    const lsbSign = isAngleScheme ? -1 : 1;
     const usbTipX = carrTipX + usbAmpV * Math.cos(thetaRad) * scale2;
     const usbTipY = carrTipY - usbAmpV * Math.sin(thetaRad) * scale2;
     if (usbAmpV > 1e-4) {
       drawArrow(carrTipX, carrTipY, usbTipX, usbTipY, '#0D9488', 2);
     }
 
-    // LSB vector (-theta, purple)
-    const lsbTipX = usbTipX + lsbAmpV * Math.cos(-thetaRad) * scale2;
-    const lsbTipY = usbTipY - lsbAmpV * Math.sin(-thetaRad) * scale2;
+    const lsbTipX = usbTipX + lsbSign * lsbAmpV * Math.cos(-thetaRad) * scale2;
+    const lsbTipY = usbTipY - lsbSign * lsbAmpV * Math.sin(-thetaRad) * scale2;
     if (lsbAmpV > 1e-4) {
       drawArrow(usbTipX, usbTipY, lsbTipX, lsbTipY, '#7C3AED', 2);
     }
@@ -229,15 +238,17 @@ export function PhasorPlot({
     // Resultant vector (amber dashed)
     drawArrow(p2.cx, p2.cy, lsbTipX, lsbTipY, '#D97706', 2.2, true);
 
-    const resI = carrierAmpV + (usbAmpV + lsbAmpV) * Math.cos(thetaRad);
-    const resQ = (usbAmpV - lsbAmpV) * Math.sin(thetaRad);
+    const resI = carrierAmpV + (usbAmpV + lsbSign * lsbAmpV) * Math.cos(thetaRad);
+    const resQ = (usbAmpV - lsbSign * lsbAmpV) * Math.sin(thetaRad);
     const resMag = Math.hypot(resI, resQ);
     ctx.fillStyle = '#475569';
     ctx.font = '10px "IBM Plex Mono", ui-monospace, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     ctx.fillText(
-      `abs(R) = ${resMag.toFixed(2)} V (I=${resI.toFixed(2)}, Q=${resQ.toFixed(2)})`,
+      isAngleScheme
+        ? `1st-order NBFM sum: I=${resI.toFixed(2)}, Q=${resQ.toFixed(2)} (90 deg)`
+        : `abs(R) = ${resMag.toFixed(2)} V (I=${resI.toFixed(2)}, Q=${resQ.toFixed(2)})`,
       p2.cx,
       p2.cy + p2.radius + 8,
     );

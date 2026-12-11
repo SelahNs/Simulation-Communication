@@ -9,8 +9,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Square, Volume2 } from 'lucide-react';
 import {
+  kfFromHzPerV,
+  kfToHzPerV,
+  modulateAngle,
+  type AngleModulatorParams,
+} from './dsp/angleModulators';
+import { measureOccupiedBandwidth98 } from './dsp/besselBandwidth';
+import {
   encodeWavMono16,
   prepareAudioBufferSamples,
+  processAngleAudioBasebandChain,
   processAudioBasebandChain,
 } from './dsp/audio';
 import {
@@ -42,6 +50,18 @@ import type {
   WarningItem,
   WorkspaceTab,
 } from './dsp/types';
+import {
+  demodulatePllFm,
+  demodulatePmChain,
+  demodulateSlopeDiscriminator,
+} from './dsp/angleDemodulators';
+import {
+  AngleRxSidebarCard,
+  createDefaultLiveAngleRxParams,
+  type LiveAngleDemodSummary,
+  type LiveAngleRxParams,
+} from './components/AngleDemodPanel';
+import { AngleLabDeck } from './components/AngleLabDeck';
 import { BlockDiagram, type ChainStage } from './components/BlockDiagram';
 import { ChannelPanel } from './components/ChannelPanel';
 import { HelpModal } from './components/HelpModal';
@@ -52,8 +72,10 @@ import { RxPanel } from './components/RxPanel';
 import { TheoryCheckTab } from './components/TheoryCheckTab';
 import { TopBar } from './components/TopBar';
 import { TransformsLab } from './components/TransformsLab';
-import { TxPanel } from './components/TxPanel';
+import { TunerLabTab } from './components/TunerLabTab';
+import { TxPanel, type UnifiedTxScheme } from './components/TxPanel';
 import { WarnBanner } from './components/WarnBanner';
+import { WaterfallCanvas } from './components/WaterfallCanvas';
 import { createDefaultInputParams, evaluateInputWarnings } from './state/simDefaults';
 
 function createDefaultTxParams(): ModulatorParams {
@@ -79,6 +101,17 @@ function createDefaultTxParams(): ModulatorParams {
   };
 }
 
+function createDefaultAngleParams(): AngleModulatorParams {
+  return {
+    scheme: 'fm',
+    acV: 2.0,
+    fcHz: 60000,
+    kfValue: 5000,
+    kfUnit: 'hz_per_v',
+    kpRadPerV: 3.0,
+  };
+}
+
 function createDefaultRxParams(): DemodulatorParams {
   return {
     type: 'envelope',
@@ -99,18 +132,20 @@ const DEMOD_LABELS: Record<DemodType, string> = {
   costas_loop: 'Costas Loop (I-Q)',
 };
 
-const SCHEME_LABELS: Record<ModScheme, string> = {
+const SCHEME_LABELS: Record<UnifiedTxScheme, string> = {
   am: 'Conventional AM (DSB-LC)',
   square_law: 'Square-Law AM (+ BPF)',
   switching: 'Switching AM (+ BPF)',
   dsb_sc: 'DSB-SC (Suppressed Carrier)',
   ssb: 'SSB-SC (Single Sideband)',
   vsb: 'VSB (Vestigial Sideband)',
+  fm: 'FM (Frequency Modulation)',
+  pm: 'PM (Phase Modulation)',
 };
 
 /**
  * Compute coherent automatic analysis settings:
- * - Passband mode: fs >= max(8*(fc + W), 10*fc, 32*fSig, 8000) (plus >= 6*fc when nonlinear 2fc/3fc harmonics exist)
+ * - Passband mode: fs >= max(8*(fc + W_sideband), 10*fc, 32*fSig, 8000) (plus >= 12*fc for nonlinear 2fc/3fc)
  * - Hann window
  * - Exact integer number of message periods with N a power of 2 (capped at 65536) for zero truncation DC bias
  */
@@ -119,8 +154,9 @@ function resolveEffectiveParams(
   autoAnalysis: boolean,
   audioData: UploadedAudioData | null,
   hasModulator: boolean,
-  scheme: ModScheme,
+  scheme: UnifiedTxScheme,
   demodType: DemodType,
+  angleParams: AngleModulatorParams,
 ): InputParams {
   if (params.signalType === 'audio') {
     const fsHz = audioData ? audioData.sampleRateHz : params.fsHz;
@@ -145,11 +181,24 @@ function resolveEffectiveParams(
       ? Math.min(params.f1Hz, params.f2Hz)
       : params.f1Hz;
 
+  let sidebandHalfSpanHz = fHighestBasebandHz;
+  if (scheme === 'fm' || scheme === 'pm') {
+    const ampPeak =
+      params.signalType === 'two_tone'
+        ? params.ampV + params.amp2V + Math.abs(params.dcOffsetV)
+        : params.ampV + Math.abs(params.dcOffsetV);
+    const estDfHz =
+      scheme === 'fm'
+        ? Math.abs(kfToHzPerV(angleParams.kfValue, angleParams.kfUnit)) * ampPeak
+        : Math.abs(angleParams.kpRadPerV) * ampPeak * fSigHz;
+    sidebandHalfSpanHz = Math.min(params.fcHz * 2, estDfHz + fHighestBasebandHz);
+  }
+
   const nonlinearFactor =
     scheme === 'square_law' || scheme === 'switching' || demodType === 'squaring_loop' ? 12 : 10;
   const minFsHz = hasModulator
     ? Math.max(
-        8 * (params.fcHz + fHighestBasebandHz),
+        8 * (params.fcHz + sidebandHalfSpanHz),
         nonlinearFactor * params.fcHz,
         32 * fSigHz,
         8000,
@@ -239,9 +288,14 @@ export default function App() {
   const [helpOpen, setHelpOpen] = useState(false);
 
   const [inputParams, setInputParams] = useState<InputParams>(createDefaultInputParams);
+  const [activeTxScheme, setActiveTxScheme] = useState<UnifiedTxScheme>('am');
   const [txParams, setTxParams] = useState<ModulatorParams>(createDefaultTxParams);
+  const [angleParams, setAngleParams] = useState<AngleModulatorParams>(createDefaultAngleParams);
   const [channelParams, setChannelParams] = useState<ChannelParams>(createDefaultChannelParams);
   const [rxParams, setRxParams] = useState<DemodulatorParams>(createDefaultRxParams);
+  const [angleRxParams, setAngleRxParams] = useState<LiveAngleRxParams>(
+    createDefaultLiveAngleRxParams,
+  );
   const [autoAnalysis, setAutoAnalysis] = useState<boolean>(true);
   const [realWorldFcHz, setRealWorldFcHz] = useState<string>('');
   const [oneSidedSpec, setOneSidedSpec] = useState<boolean>(true);
@@ -249,6 +303,7 @@ export default function App() {
   const [zoomAroundFc, setZoomAroundFc] = useState<boolean>(true);
   const [showEnvelopeOverlay, setShowEnvelopeOverlay] = useState<boolean>(true);
   const [showDemodErrorTrace, setShowDemodErrorTrace] = useState<boolean>(false);
+  const [showWaterfall, setShowWaterfall] = useState<boolean>(true);
   const [audioData, setAudioData] = useState<UploadedAudioData | null>(null);
   const [videoData, setVideoData] = useState<UploadedVideoData | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -256,6 +311,9 @@ export default function App() {
   const [playingSource, setPlayingSource] = useState<'none' | 'orig' | 'rec'>('none');
   const audioCtxRef = useRef<AudioContext | null>(null);
   const audioNodeRef = useRef<AudioBufferSourceNode | null>(null);
+  const liveAngleDemodRef = useRef<LiveAngleDemodSummary | null>(null);
+
+  const isAngle = activeTxScheme === 'fm' || activeTxScheme === 'pm';
 
   const stopAudioPlayback = () => {
     if (audioNodeRef.current) {
@@ -289,10 +347,11 @@ export default function App() {
         autoAnalysis,
         audioData,
         hasModulator,
-        txParams.scheme,
+        activeTxScheme,
         rxParams.type,
+        angleParams,
       ),
-    [inputParams, autoAnalysis, audioData, hasModulator, txParams.scheme, rxParams.type],
+    [inputParams, autoAnalysis, audioData, hasModulator, activeTxScheme, rxParams.type, angleParams],
   );
 
   const simMode: SimulationMode =
@@ -304,6 +363,19 @@ export default function App() {
     setInputParams((prev) => ({ ...prev, ...patch }));
     if (patch.fcHz !== undefined) {
       setTxParams((prev) => ({ ...prev, fcHz: patch.fcHz! }));
+      setAngleParams((prev) => ({ ...prev, fcHz: patch.fcHz! }));
+    }
+  };
+
+  const handleSelectScheme = (next: UnifiedTxScheme) => {
+    setActiveTxScheme(next);
+    if (next === 'fm' || next === 'pm') {
+      setAngleParams((prev) => ({ ...prev, scheme: next }));
+      if (spectrumView === 'pre_bpf' || spectrumView === 'demodulated') {
+        setSpectrumView('modulated');
+      }
+    } else {
+      handleTxParamChange({ scheme: next });
     }
   };
 
@@ -320,8 +392,29 @@ export default function App() {
       }
       return next;
     });
+    if (patch.scheme !== undefined) {
+      setActiveTxScheme(patch.scheme);
+    }
     if (patch.fcHz !== undefined) {
       setInputParams((prev) => ({ ...prev, fcHz: patch.fcHz! }));
+      setAngleParams((prev) => ({ ...prev, fcHz: patch.fcHz! }));
+    }
+    if (patch.acV !== undefined) {
+      setAngleParams((prev) => ({ ...prev, acV: patch.acV! }));
+    }
+  };
+
+  const handleAngleParamChange = (patch: Partial<AngleModulatorParams>) => {
+    setAngleParams((prev) => ({ ...prev, ...patch }));
+    if (patch.scheme !== undefined) {
+      setActiveTxScheme(patch.scheme);
+    }
+    if (patch.fcHz !== undefined) {
+      setInputParams((prev) => ({ ...prev, fcHz: patch.fcHz! }));
+      setTxParams((prev) => ({ ...prev, fcHz: patch.fcHz! }));
+    }
+    if (patch.acV !== undefined) {
+      setTxParams((prev) => ({ ...prev, acV: patch.acV! }));
     }
   };
 
@@ -329,7 +422,74 @@ export default function App() {
     setRxParams((prev) => ({ ...prev, ...patch }));
   };
 
+  const handleLoadPresetFm = () => {
+    setInputParams((prev) => ({
+      ...prev,
+      signalType: 'sine',
+      f1Hz: 1000,
+      ampV: 1.0,
+      dcOffsetV: 0,
+      fcHz: 60000,
+      spectrumScale: 'linear',
+    }));
+    setTxParams((prev) => ({ ...prev, acV: 2.0, fcHz: 60000 }));
+    setAngleParams((prev) => ({
+      ...prev,
+      scheme: 'fm',
+      acV: 2.0,
+      fcHz: 60000,
+      kfValue: 5000,
+      kfUnit: 'hz_per_v',
+    }));
+    setActiveTxScheme('fm');
+    setAngleRxParams((prev) => ({ ...prev, mode: 'pll_fm', pllKvHzPerV: 5000, pllLoopBwHz: 10000 }));
+    setSpectrumView('modulated');
+    setZoomAroundFc(true);
+    setActiveStage('tx');
+  };
+
+  const handleLoadPresetPm = () => {
+    setInputParams((prev) => ({
+      ...prev,
+      signalType: 'sine',
+      f1Hz: 1000,
+      ampV: 1.0,
+      dcOffsetV: 0,
+      fcHz: 60000,
+      spectrumScale: 'linear',
+    }));
+    setTxParams((prev) => ({ ...prev, acV: 2.0, fcHz: 60000 }));
+    setAngleParams((prev) => ({
+      ...prev,
+      scheme: 'pm',
+      acV: 2.0,
+      fcHz: 60000,
+      kpRadPerV: 3.0,
+    }));
+    setActiveTxScheme('pm');
+    setAngleRxParams((prev) => ({ ...prev, mode: 'pm_chain' }));
+    setSpectrumView('modulated');
+    setZoomAroundFc(true);
+    setActiveStage('tx');
+  };
+
+  const handleSetToneBeta = (targetBeta: number) => {
+    const peakAmp = Math.max(1e-3, effectiveParams.ampV);
+    const fm = Math.max(10, effectiveParams.f1Hz);
+    if (activeTxScheme === 'pm') {
+      const nextKp = targetBeta / peakAmp;
+      setAngleParams((prev) => ({ ...prev, kpRadPerV: Number(nextKp.toFixed(4)) }));
+    } else {
+      const kfHz = (targetBeta * fm) / peakAmp;
+      setAngleParams((prev) => ({
+        ...prev,
+        kfValue: Number(kfFromHzPerV(kfHz, prev.kfUnit).toFixed(2)),
+      }));
+    }
+  };
+
   const handleLoadPresetA4 = () => {
+    setActiveTxScheme('am');
     setInputParams((prev) => ({
       ...prev,
       signalType: 'sine',
@@ -355,6 +515,7 @@ export default function App() {
   };
 
   const handleLoadPresetA5 = () => {
+    setActiveTxScheme('am');
     setInputParams((prev) => ({
       ...prev,
       signalType: 'two_tone',
@@ -382,6 +543,7 @@ export default function App() {
   };
 
   const handleLoadPresetSsbErr = () => {
+    setActiveTxScheme('ssb');
     setInputParams((prev) => ({
       ...prev,
       signalType: 'sine',
@@ -413,6 +575,7 @@ export default function App() {
   };
 
   const handleLoadPresetVsb = () => {
+    setActiveTxScheme('vsb');
     setInputParams((prev) => ({
       ...prev,
       signalType: 'two_tone',
@@ -447,6 +610,7 @@ export default function App() {
   };
 
   const handleLoadPresetA7 = () => {
+    setActiveTxScheme('am');
     setInputParams((prev) => ({
       ...prev,
       signalType: 'sine',
@@ -475,6 +639,7 @@ export default function App() {
   };
 
   const handleLoadPresetA9Null = () => {
+    setActiveTxScheme('dsb_sc');
     setInputParams((prev) => ({
       ...prev,
       signalType: 'sine',
@@ -501,6 +666,7 @@ export default function App() {
   };
 
   const handleLoadPresetA10Squaring = () => {
+    setActiveTxScheme('dsb_sc');
     setInputParams((prev) => ({
       ...prev,
       signalType: 'sine',
@@ -528,6 +694,7 @@ export default function App() {
   };
 
   const handleLoadPresetA10Costas = () => {
+    setActiveTxScheme('dsb_sc');
     setInputParams((prev) => ({
       ...prev,
       signalType: 'sine',
@@ -559,6 +726,7 @@ export default function App() {
   };
 
   const handlePresetN7Dsb = () => {
+    setActiveTxScheme('dsb_sc');
     setInputParams((prev) => ({
       ...prev,
       signalType: 'sine',
@@ -594,6 +762,7 @@ export default function App() {
   };
 
   const handlePresetN7Ssb = () => {
+    setActiveTxScheme('ssb');
     setInputParams((prev) => ({
       ...prev,
       signalType: 'sine',
@@ -633,6 +802,7 @@ export default function App() {
   };
 
   const handlePresetN9Threshold = () => {
+    setActiveTxScheme('am');
     setInputParams((prev) => ({
       ...prev,
       signalType: 'sine',
@@ -670,6 +840,7 @@ export default function App() {
   };
 
   const handlePresetEcho = () => {
+    setActiveTxScheme('dsb_sc');
     setInputParams((prev) => ({
       ...prev,
       signalType: 'two_tone',
@@ -722,7 +893,9 @@ export default function App() {
     if (audioData?.objectUrl) URL.revokeObjectURL(audioData.objectUrl);
     if (videoData?.objectUrl) URL.revokeObjectURL(videoData.objectUrl);
     setInputParams(createDefaultInputParams());
+    setActiveTxScheme('am');
     setTxParams(createDefaultTxParams());
+    setAngleParams(createDefaultAngleParams());
     setChannelParams(createDefaultChannelParams());
     setRxParams(createDefaultRxParams());
     setAutoAnalysis(true);
@@ -778,14 +951,51 @@ export default function App() {
 
   const wEstHz = useMemo(() => estimateInputBandwidthHz(effectiveParams), [effectiveParams]);
 
-  // Run active modulator (all 6 schemes)
+  const fFundamentalHz = useMemo(() => {
+    if (effectiveParams.signalType === 'audio') return 1000;
+    if (effectiveParams.signalType === 'two_tone') {
+      return Math.min(effectiveParams.f1Hz, effectiveParams.f2Hz);
+    }
+    return effectiveParams.f1Hz;
+  }, [effectiveParams.signalType, effectiveParams.f1Hz, effectiveParams.f2Hz]);
+
+  // Run Step 1 linear modulator (all 6 schemes)
   const modResult = useMemo(() => {
-    if (!activeSignal || simMode !== 'passband') return null;
+    if (isAngle || !activeSignal || simMode !== 'passband') return null;
     return modulateSignal(activeSignal.samples, activeSignal.fsHz, wEstHz, {
       ...txParams,
       fcHz: effectiveParams.fcHz,
     });
-  }, [activeSignal, simMode, wEstHz, txParams, effectiveParams.fcHz]);
+  }, [isAngle, activeSignal, simMode, wEstHz, txParams, effectiveParams.fcHz]);
+
+  // Run Step 2 angle modulator (FM / PM — works for all 5 analytical types + uploaded audio preview slice)
+  const angleModResult = useMemo(() => {
+    if (!isAngle || !activeSignal) return null;
+    const wForAngle =
+      effectiveParams.signalType === 'audio'
+        ? Math.min(activeSignal.fsHz * 0.4, 4000)
+        : wEstHz;
+    const fcForAngle =
+      effectiveParams.signalType === 'audio'
+        ? Math.min(effectiveParams.fcHz, activeSignal.fsHz * 0.25)
+        : effectiveParams.fcHz;
+    return modulateAngle(activeSignal.samples, activeSignal.fsHz, wForAngle, fFundamentalHz, {
+      ...angleParams,
+      scheme: activeTxScheme === 'pm' ? 'pm' : 'fm',
+      acV: txParams.acV,
+      fcHz: fcForAngle,
+    });
+  }, [
+    isAngle,
+    activeSignal,
+    effectiveParams.signalType,
+    effectiveParams.fcHz,
+    wEstHz,
+    fFundamentalHz,
+    angleParams,
+    activeTxScheme,
+    txParams.acV,
+  ]);
 
   const msgPowerWatt = useMemo(
     () => (activeSignal ? computeSignalStats(activeSignal.samples).totalPowerWatt : 0),
@@ -807,6 +1017,17 @@ export default function App() {
         muTheory: modResult.metrics.muTheory,
       });
     }
+    if (angleModResult && activeSignal && simMode === 'passband') {
+      const halfCarson = Math.max(wEstHz, 0.5 * angleModResult.metrics.carsonBwHz);
+      return applyChannel(angleModResult.samples, angleModResult.fsHz, channelParams, {
+        scheme: 'dsb_sc',
+        fcHz: angleModResult.fcHz,
+        wHz: Math.min(halfCarson, angleModResult.fcHz * 0.85),
+        kaEffectivePerV: 0,
+        messagePowerWatt: msgPowerWatt,
+        muTheory: 0,
+      });
+    }
     if (activeSignal && simMode === 'baseband') {
       const audioBwHz = Math.min(activeSignal.fsHz * 0.45, 8000);
       return applyChannel(activeSignal.samples, activeSignal.fsHz, channelParams, {
@@ -822,6 +1043,7 @@ export default function App() {
     return null;
   }, [
     modResult,
+    angleModResult,
     activeSignal,
     simMode,
     channelParams,
@@ -838,7 +1060,7 @@ export default function App() {
 
   // Run active Receiver (Rx) demodulator on post-channel signal (and noiseless reference when AWGN is active)
   const { demodResult, outputSnr } = useMemo(() => {
-    if (!modResult || !activeSignal || !channelResult) {
+    if (isAngle || !modResult || !activeSignal || !channelResult) {
       return { demodResult: null, outputSnr: null };
     }
     const rxMeta = {
@@ -899,8 +1121,30 @@ export default function App() {
   ]);
 
   // Full-clip complex-envelope baseband pipeline for uploaded Audio files (up to 30 s, justified by F11)
+  // S2-10: supports ALL SIX schemes — AM, DSB-SC, SSB, VSB, FM, and PM!
   const audioChainResult = useMemo(() => {
     if (effectiveParams.signalType !== 'audio' || !audioData) return null;
+    if (isAngle) {
+      return processAngleAudioBasebandChain(
+        audioData.samples,
+        audioData.sampleRateHz,
+        {
+          ...angleParams,
+          scheme: activeTxScheme === 'pm' ? 'pm' : 'fm',
+          acV: txParams.acV,
+          fcHz: effectiveParams.fcHz,
+        },
+        channelParams,
+        {
+          demodType: angleRxParams.mode === 'pll_fm' ? 'pll' : angleRxParams.mode,
+          useLimiter: angleRxParams.useLimiter,
+          limiterThresholdV: 0.25,
+          slopeBtHz: angleRxParams.slopeBtKhz * 1000,
+          pllLoopBwHz: angleRxParams.pllLoopBwHz,
+          pllKvHzPerV: angleRxParams.pllKvHzPerV,
+        },
+      );
+    }
     return processAudioBasebandChain(
       audioData.samples,
       audioData.sampleRateHz,
@@ -908,7 +1152,18 @@ export default function App() {
       channelParams,
       rxParams,
     );
-  }, [effectiveParams.signalType, effectiveParams.fcHz, audioData, txParams, channelParams, rxParams]);
+  }, [
+    isAngle,
+    activeTxScheme,
+    effectiveParams.signalType,
+    effectiveParams.fcHz,
+    audioData,
+    txParams,
+    angleParams,
+    channelParams,
+    rxParams,
+    angleRxParams,
+  ]);
 
   const audioPreviewTms = useMemo(() => {
     if (!audioChainResult) return null;
@@ -920,13 +1175,14 @@ export default function App() {
   const handlePlayAudio = (which: 'orig' | 'rec') => {
     stopAudioPlayback();
     const isAudioMode = Boolean(audioChainResult);
+    const angleRec = isAngle ? liveAngleDemodRef.current?.recovered ?? null : null;
     const samples = isAudioMode
       ? which === 'orig'
         ? audioChainResult!.originalFull
         : audioChainResult!.recoveredFull
       : which === 'orig'
         ? activeSignal?.samples ?? null
-        : demodResult?.recovered ?? channelResult?.rxInputSamples ?? null;
+        : angleRec ?? demodResult?.recovered ?? channelResult?.rxInputSamples ?? null;
     const srcFs = isAudioMode ? audioChainResult!.workFsHz : activeSignal?.fsHz ?? 44100;
     if (!samples || samples.length === 0) return;
 
@@ -961,9 +1217,10 @@ export default function App() {
 
   const handleExportRecoveredWav = () => {
     const isAudioMode = Boolean(audioChainResult);
+    const angleRec = isAngle ? liveAngleDemodRef.current?.recovered ?? null : null;
     const samples = isAudioMode
       ? audioChainResult!.recoveredFull
-      : demodResult?.recovered ?? channelResult?.rxInputSamples ?? null;
+      : angleRec ?? demodResult?.recovered ?? channelResult?.rxInputSamples ?? null;
     const srcFs = isAudioMode ? audioChainResult!.workFsHz : activeSignal?.fsHz ?? 44100;
     if (!samples || samples.length === 0) return;
     const { pcm, fsHz } = prepareAudioBufferSamples(samples, srcFs, {
@@ -975,7 +1232,8 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `eceg3174_${txParams.scheme}_${rxParams.type}_recovered.wav`;
+    const rxTag = isAngle ? angleRxParams.mode : rxParams.type;
+    a.download = `eceg3174_${activeTxScheme}_${rxTag}_recovered.wav`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -1231,6 +1489,232 @@ export default function App() {
     zoomAroundFc,
   ]);
 
+  // Step 2 Chunk 4 (S2-07): Live Angle Demodulation on Rx channel output
+  const liveAngleDemod = useMemo<LiveAngleDemodSummary | null>(() => {
+    if (!angleModResult || !activeSignal) return null;
+    const rxSig = channelResult ? channelResult.rxInputSamples : angleModResult.samples;
+    const { fsHz, fcHz } = angleModResult;
+    const { kfHzPerV, kpRadPerV } = angleModResult.metrics;
+    const effW = Math.max(
+      effectiveParams.signalType === 'audio'
+        ? Math.min(activeSignal.fsHz * 0.4, 4000)
+        : wEstHz,
+      fFundamentalHz,
+    );
+
+    if (angleRxParams.mode === 'pm_chain') {
+      const res = demodulatePmChain(
+        rxSig,
+        activeSignal.samples,
+        fsHz,
+        fcHz,
+        kpRadPerV,
+        effW,
+        angleRxParams.useLimiter,
+      );
+      return {
+        modeLabel: 'PM Demodulator Chain',
+        recovered: res.recovered,
+        rmsErrorPct: res.rmsErrorPct,
+        correlation: res.correlation,
+        statusBadge: res.correlation > 0.95 ? 'TRACKED' : 'DISTORTED',
+        statusOk: res.correlation > 0.95,
+        extraNote: `Diff -> Env -> DC Block -> Int (kp=${kpRadPerV.toFixed(2)} rad/V)`,
+        warningText: null,
+      };
+    }
+
+    if (angleRxParams.mode === 'slope_diff' || angleRxParams.mode === 'slope_bpf') {
+      const res = demodulateSlopeDiscriminator(
+        rxSig,
+        activeSignal.samples,
+        fsHz,
+        fcHz,
+        kfHzPerV,
+        effW,
+        {
+          model: angleRxParams.mode === 'slope_bpf' ? 'linear_slope_bpf' : 'differentiator',
+          btHz: angleRxParams.slopeBtKhz * 1000,
+          useLimiter: angleRxParams.useLimiter,
+        },
+      );
+      return {
+        modeLabel:
+          angleRxParams.mode === 'slope_bpf'
+            ? 'Linear-Slope BPF Discriminator'
+            : 'Differentiator + Envelope Discriminator',
+        recovered: res.recovered,
+        rmsErrorPct: res.rmsErrorPct,
+        correlation: res.correlation,
+        statusBadge:
+          angleRxParams.mode === 'slope_bpf'
+            ? res.conditionSatisfied
+              ? `2Df/BT=${res.slopeConditionRatio.toFixed(2)} OK`
+              : `2Df/BT=${res.slopeConditionRatio.toFixed(2)} CLIP`
+            : 'LINEAR DIFF',
+        statusOk: angleRxParams.mode === 'slope_diff' || res.conditionSatisfied,
+        extraNote: `2*kf*|m|max / BT = ${res.slopeConditionRatio.toFixed(2)} (BT=${angleRxParams.slopeBtKhz.toFixed(1)} kHz)`,
+        warningText: res.warningText,
+      };
+    }
+
+    const res = demodulatePllFm(
+      rxSig,
+      activeSignal.samples,
+      fsHz,
+      fcHz,
+      kfHzPerV,
+      effW,
+      {
+        kvHzPerV: angleRxParams.pllKvHzPerV,
+        loopBandwidthHz: angleRxParams.pllLoopBwHz,
+        vcoInitOffsetHz: angleRxParams.pllInitOffsetHz,
+        useLimiter: angleRxParams.useLimiter,
+      },
+    );
+    return {
+      modeLabel: 'PLL FM Demodulator',
+      recovered: res.recoveredMessageV,
+      rmsErrorPct: res.rmsErrorVsTheoryPct,
+      correlation: res.correlation,
+      statusBadge: res.isLocked ? 'LOCKED' : 'UNLOCKED',
+      statusOk: res.isLocked,
+      extraNote: `v/m=${res.measuredGainRatio.toFixed(2)} vs kf/kv=${res.expectedGainRatio.toFixed(2)} · err=${res.rmsSteadyPhaseErrorDeg.toFixed(1)} deg`,
+      warningText: res.warningText,
+    };
+  }, [
+    angleModResult,
+    activeSignal,
+    channelResult,
+    angleRxParams,
+    effectiveParams.signalType,
+    wEstHz,
+    fFundamentalHz,
+  ]);
+
+  liveAngleDemodRef.current = liveAngleDemod;
+
+  // Compute Step 2 Angle-Modulated (FM / PM) spectrum, instantaneous freq/phase display arrays, and markers
+  const angleAnalysis = useMemo(() => {
+    if (!angleModResult || !signalAnalysis) return null;
+
+    const viewingChannel = spectrumView === 'channel' && Boolean(channelResult);
+    const targetSamples = viewingChannel
+      ? channelResult!.rawReceivedSamples
+      : angleModResult.samples;
+
+    const spec = computeSpectrum(targetSamples, angleModResult.fsHz, {
+      windowType: effectiveParams.windowType,
+      oneSided: oneSidedSpec,
+      minFftSize: 32768,
+      scaling: 'amplitude',
+    });
+
+    const fcHz = angleModResult.fcHz;
+    const nyquistHz = angleModResult.fsHz / 2;
+    const halfCarson = 0.5 * angleModResult.metrics.carsonBwHz;
+    const halfSpanHz = Math.max(halfCarson * 1.5, wEstHz * 3, 5000);
+
+    const fKhzArr: number[] = [];
+    const magArr: number[] = [];
+    for (let i = 0; i < spec.fHz.length; i++) {
+      const f = spec.fHz[i];
+      const inRange = !zoomAroundFc
+        ? true
+        : oneSidedSpec
+          ? f >= Math.max(0, fcHz - halfSpanHz) && f <= Math.min(nyquistHz, fcHz + halfSpanHz)
+          : Math.abs(f) <= Math.min(nyquistHz, fcHz + halfSpanHz);
+      if (inRange) {
+        fKhzArr.push(f / 1000);
+        magArr.push(
+          effectiveParams.spectrumScale === 'db' ? spec.magnitudeDb[i] : spec.magnitude[i],
+        );
+      }
+    }
+
+    const weightScale = oneSidedSpec ? 1 : 0.5;
+    const carrAmpMeas = measureToneAmplitudeAtFreq(angleModResult.samples, angleModResult.fsHz, fcHz);
+    const usbAmpMeas = measureToneAmplitudeAtFreq(
+      angleModResult.samples,
+      angleModResult.fsHz,
+      fcHz + fFundamentalHz,
+    );
+    const lsbAmpMeas = measureToneAmplitudeAtFreq(
+      angleModResult.samples,
+      angleModResult.fsHz,
+      Math.max(1, fcHz - fFundamentalHz),
+    );
+
+    const markers: PlotMarker[] = [
+      {
+        axis: 'x',
+        value: fcHz / 1000,
+        label: `fc (${(carrAmpMeas * weightScale).toFixed(2)} V)`,
+        color: '#1D4ED8',
+      },
+    ];
+    if (fcHz - halfCarson > 0) {
+      markers.push({
+        axis: 'x',
+        value: (fcHz - halfCarson) / 1000,
+        label: 'fc-BT/2',
+        color: '#D97706',
+      });
+    }
+    if (fcHz + halfCarson < nyquistHz) {
+      markers.push({
+        axis: 'x',
+        value: (fcHz + halfCarson) / 1000,
+        label: 'fc+BT/2',
+        color: '#D97706',
+      });
+    }
+    if (!oneSidedSpec) {
+      markers.push({ axis: 'x', value: -fcHz / 1000, label: '-fc', color: '#1D4ED8' });
+    }
+
+    const occBw98 = measureOccupiedBandwidth98(
+      angleModResult.samples,
+      angleModResult.fsHz,
+      fcHz,
+      angleModResult.metrics.carsonBwHz,
+    );
+
+    const nDisp = Math.min(signalAnalysis.displayLen, angleModResult.samples.length);
+    const instFreqKhzDisp = new Float64Array(nDisp);
+    for (let i = 0; i < nDisp; i++) {
+      instFreqKhzDisp[i] = angleModResult.instFreqHz[i] / 1000;
+    }
+
+    return {
+      spec,
+      viewingChannel,
+      fKhz: new Float64Array(fKhzArr),
+      specY: new Float64Array(magArr),
+      markers,
+      carrAmpMeas,
+      usbAmpMeas,
+      lsbAmpMeas,
+      occBw98,
+      sDisp: angleModResult.samples.subarray(0, nDisp),
+      envPosDisp: angleModResult.envelopePos.subarray(0, nDisp),
+      envNegDisp: angleModResult.envelopeNeg.subarray(0, nDisp),
+      instFreqKhzDisp,
+      phaseDevRadDisp: angleModResult.phaseDevRad.subarray(0, nDisp),
+    };
+  }, [
+    angleModResult,
+    channelResult,
+    signalAnalysis,
+    spectrumView,
+    effectiveParams.windowType,
+    effectiveParams.spectrumScale,
+    wEstHz,
+    fFundamentalHz,
+    oneSidedSpec,
+    zoomAroundFc,
+  ]);
+
   // VSB complementary symmetry visualization data: H(fc + f), H(fc - f), and Sum === 1 across [-W, +W]
   const vsbFilterPlot = useMemo(() => {
     if (txParams.scheme !== 'vsb' || !modResult) return null;
@@ -1383,17 +1867,29 @@ export default function App() {
     const list = evaluateInputWarnings(effectiveParams, mediaError);
 
     if (simMode === 'passband') {
-      const passbandMaxHz = effectiveParams.fcHz + wEstHz;
+      const halfBwHz = angleModResult ? 0.5 * angleModResult.metrics.carsonBwHz : wEstHz;
+      const passbandMaxHz = effectiveParams.fcHz + halfBwHz;
       if (passbandMaxHz >= effectiveParams.fsHz / 2) {
         list.unshift({
           id: 'aliasing-passband',
           severity: 'error',
           code: 'ALIASING',
-          title: `Passband aliasing: fc + W (${(passbandMaxHz / 1000).toFixed(1)} kHz) >= fs/2 (${(effectiveParams.fsHz / 2000).toFixed(1)} kHz)`,
+          title: `Passband aliasing: fc + B/2 (${(passbandMaxHz / 1000).toFixed(1)} kHz) >= fs/2 (${(effectiveParams.fsHz / 2000).toFixed(1)} kHz)`,
           detail:
-            'Turn Auto Analysis ON or increase sampling rate fs above 2*(fc + W) (recommended >= 8*fc).',
+            'Turn Auto Analysis ON or increase sampling rate fs above 2*(fc + B/2) (recommended >= 8*fc).',
         });
       }
+    }
+
+    if (angleModResult?.metrics.sidebandFoldoverWarning) {
+      list.push({
+        id: 'angle-foldover',
+        severity: 'warning',
+        code: 'ANGLE-FOLDOVER',
+        title: `Carrier fc (${(angleModResult.fcHz / 1000).toFixed(1)} kHz) <= Carson BT/2 (${(angleModResult.metrics.carsonBwHz / 2000).toFixed(1)} kHz)`,
+        detail:
+          'Significant FM/PM sidebands extend below 0 Hz and fold into positive frequencies. Raise fc or reduce kf / kp.',
+      });
     }
 
     if (modResult?.metrics.overModulated) {
@@ -1549,6 +2045,7 @@ export default function App() {
     simMode,
     wEstHz,
     modResult,
+    angleModResult,
     demodResult,
     channelResult,
     audioChainResult,
@@ -1571,35 +2068,42 @@ export default function App() {
     return formatDiffPct(signalAnalysis.stats.totalPowerWatt, theoryPower.powerWatt, 'W', 4);
   }, [signalAnalysis, theoryPower]);
 
-  const txSchemeLabel =
-    txParams.scheme === 'ssb'
+  const txSchemeLabel = isAngle
+    ? SCHEME_LABELS[activeTxScheme]
+    : txParams.scheme === 'ssb'
       ? `SSB-${txParams.ssbSideband.toUpperCase()} (${txParams.ssbMethod === 'hilbert' ? 'Hilbert' : 'Filter'})`
       : txParams.scheme === 'vsb'
         ? `VSB-${txParams.vsbMainSideband.toUpperCase()}${txParams.vsbWithCarrier ? '+C' : ''}`
         : SCHEME_LABELS[txParams.scheme];
 
-  const txMetric = modResult
-    ? txParams.scheme === 'am' || txParams.scheme === 'square_law' || txParams.scheme === 'switching'
-      ? `fc=${(effectiveParams.fcHz / 1000).toFixed(1)} kHz · mu=${modResult.metrics.muTheory.toFixed(2)}`
-      : txParams.scheme === 'ssb'
-        ? `fc=${(effectiveParams.fcHz / 1000).toFixed(1)} kHz · BT=${(modResult.metrics.btTheoryHz / 1000).toFixed(1)} kHz`
-        : txParams.scheme === 'vsb'
-          ? `fc=${(effectiveParams.fcHz / 1000).toFixed(1)} kHz · fv=${(txParams.vsbVestigeHz / 1000).toFixed(2)} kHz`
-          : `fc=${(effectiveParams.fcHz / 1000).toFixed(1)} kHz · eta=${modResult.metrics.etaMeasuredPct.toFixed(1)}%`
-    : `fc=${(effectiveParams.fcHz / 1000).toFixed(1)} kHz`;
+  const txMetric = angleModResult
+    ? angleModResult.scheme === 'fm'
+      ? `fc=${(angleModResult.fcHz / 1000).toFixed(1)} kHz · Df=${(angleModResult.metrics.deltaFTheoryHz / 1000).toFixed(2)} kHz · beta=${angleModResult.metrics.betaF?.toFixed(2) ?? '—'}`
+      : `fc=${(angleModResult.fcHz / 1000).toFixed(1)} kHz · beta_p=${angleModResult.metrics.betaP?.toFixed(2) ?? '—'} rad`
+    : modResult
+      ? txParams.scheme === 'am' || txParams.scheme === 'square_law' || txParams.scheme === 'switching'
+        ? `fc=${(effectiveParams.fcHz / 1000).toFixed(1)} kHz · mu=${modResult.metrics.muTheory.toFixed(2)}`
+        : txParams.scheme === 'ssb'
+          ? `fc=${(effectiveParams.fcHz / 1000).toFixed(1)} kHz · BT=${(modResult.metrics.btTheoryHz / 1000).toFixed(1)} kHz`
+          : txParams.scheme === 'vsb'
+            ? `fc=${(effectiveParams.fcHz / 1000).toFixed(1)} kHz · fv=${(txParams.vsbVestigeHz / 1000).toFixed(2)} kHz`
+            : `fc=${(effectiveParams.fcHz / 1000).toFixed(1)} kHz · eta=${modResult.metrics.etaMeasuredPct.toFixed(1)}%`
+      : `fc=${(effectiveParams.fcHz / 1000).toFixed(1)} kHz`;
 
-  const rxLabel = DEMOD_LABELS[rxParams.type];
-  const rxMetric = demodResult
-    ? rxParams.type === 'envelope'
-      ? `RC=${demodResult.metrics.rcUsedUs?.toFixed(0) ?? '—'} us · err=${demodResult.metrics.rmsErrorPct.toFixed(1)}%`
-      : rxParams.type === 'coherent'
-        ? `phi=${rxParams.loPhaseErrDeg.toFixed(0)} deg · gain=${demodResult.metrics.amplitudeGainRatio.toFixed(2)}`
-        : demodResult.metrics.loopLocked
-          ? `${demodResult.metrics.loopInverted180 ? '180 deg' : '0 deg'} lock · r=${demodResult.metrics.correlation.toFixed(3)}`
-          : `err=${demodResult.metrics.loopFinalErrorDeg?.toFixed(1) ?? '—'} deg`
-    : audioChainResult
-      ? `Baseband · err=${audioChainResult.rmsErrorPct.toFixed(1)}% · r=${audioChainResult.correlation.toFixed(3)}`
-      : 'Ready';
+  const rxLabel = isAngle ? 'Angle Rx (Chunk 4)' : DEMOD_LABELS[rxParams.type];
+  const rxMetric = isAngle
+    ? 'Limiter / Slope / PLL'
+    : demodResult
+      ? rxParams.type === 'envelope'
+        ? `RC=${demodResult.metrics.rcUsedUs?.toFixed(0) ?? '—'} us · err=${demodResult.metrics.rmsErrorPct.toFixed(1)}%`
+        : rxParams.type === 'coherent'
+          ? `phi=${rxParams.loPhaseErrDeg.toFixed(0)} deg · gain=${demodResult.metrics.amplitudeGainRatio.toFixed(2)}`
+          : demodResult.metrics.loopLocked
+            ? `${demodResult.metrics.loopInverted180 ? '180 deg' : '0 deg'} lock · r=${demodResult.metrics.correlation.toFixed(3)}`
+            : `err=${demodResult.metrics.loopFinalErrorDeg?.toFixed(1) ?? '—'} deg`
+      : audioChainResult
+        ? `Baseband · err=${audioChainResult.rmsErrorPct.toFixed(1)}% · r=${audioChainResult.correlation.toFixed(3)}`
+        : 'Ready';
 
   const channelLabel =
     channelParams.ltiType === 'echo'
@@ -1671,9 +2175,121 @@ export default function App() {
     return series;
   }, [modulatedAnalysis, signalAnalysis, modResult, showEnvelopeOverlay]);
 
+  const angleTimeSeries = useMemo<PlotSeries[]>(() => {
+    if (!angleAnalysis || !signalAnalysis) return [];
+    const tSub = signalAnalysis.tMs.subarray(0, angleAnalysis.sDisp.length);
+    const series: PlotSeries[] = [
+      {
+        label: 's(t)',
+        x: tSub,
+        y: angleAnalysis.sDisp,
+        color: '#1D4ED8',
+        lineWidth: 1.15,
+      },
+    ];
+    if (showEnvelopeOverlay) {
+      series.push(
+        {
+          label: '+Ac (const)',
+          x: tSub,
+          y: angleAnalysis.envPosDisp,
+          color: '#D97706',
+          lineWidth: 1.6,
+          dashed: true,
+        },
+        {
+          label: '-Ac (const)',
+          x: tSub,
+          y: angleAnalysis.envNegDisp,
+          color: '#D97706',
+          lineWidth: 1.4,
+          dashed: true,
+        },
+      );
+    }
+    return series;
+  }, [angleAnalysis, signalAnalysis, showEnvelopeOverlay]);
+
   const showModSpectrum =
     (spectrumView === 'modulated' || spectrumView === 'pre_bpf' || spectrumView === 'channel') &&
-    Boolean(modulatedAnalysis);
+    Boolean(modulatedAnalysis || angleAnalysis);
+
+  // Active signal for S2-09 STFT Waterfall (works for every modulation scheme & view)
+  const waterfallSource = useMemo<{
+    samples: Float64Array;
+    fsHz: number;
+    fcHz?: number;
+    btHz?: number;
+    title: string;
+  } | null>(() => {
+    if (!activeSignal) return null;
+    if (spectrumView === 'channel' && channelResult) {
+      return {
+        samples: channelResult.rawReceivedSamples,
+        fsHz: activeSignal.fsHz,
+        fcHz: effectiveParams.fcHz,
+        btHz: angleModResult ? angleModResult.metrics.carsonBwHz : 2 * wEstHz,
+        title: `Spectrum Waterfall (STFT, Hann) — Channel r(t) [${txSchemeLabel}]`,
+      };
+    }
+    if (spectrumView === 'pre_bpf' && modResult?.preFilterSamples) {
+      return {
+        samples: modResult.preFilterSamples,
+        fsHz: activeSignal.fsHz,
+        fcHz: effectiveParams.fcHz,
+        btHz: 4 * wEstHz,
+        title: `Spectrum Waterfall (STFT, Hann) — Pre-BPF v2(t) [${txSchemeLabel}]`,
+      };
+    }
+    if (spectrumView === 'demodulated' && demodResult) {
+      return {
+        samples: demodResult.recovered,
+        fsHz: activeSignal.fsHz,
+        title: `Spectrum Waterfall (STFT, Hann) — Demodulated m_hat(t) [${rxLabel}]`,
+      };
+    }
+    if (spectrumView === 'message') {
+      return {
+        samples: activeSignal.samples,
+        fsHz: activeSignal.fsHz,
+        title: `Spectrum Waterfall (STFT, Hann) — Message m(t)`,
+      };
+    }
+    if (angleModResult) {
+      return {
+        samples: angleModResult.samples,
+        fsHz: angleModResult.fsHz,
+        fcHz: angleModResult.fcHz,
+        btHz: angleModResult.metrics.carsonBwHz,
+        title: `Spectrum Waterfall (STFT, Hann) — ${txSchemeLabel}`,
+      };
+    }
+    if (modResult) {
+      return {
+        samples: modResult.samples,
+        fsHz: modResult.fsHz,
+        fcHz: modResult.fcHz,
+        btHz: 2 * wEstHz,
+        title: `Spectrum Waterfall (STFT, Hann) — ${txSchemeLabel}`,
+      };
+    }
+    return {
+      samples: activeSignal.samples,
+      fsHz: activeSignal.fsHz,
+      title: `Spectrum Waterfall (STFT, Hann) — Baseband Signal`,
+    };
+  }, [
+    activeSignal,
+    spectrumView,
+    channelResult,
+    modResult,
+    angleModResult,
+    demodResult,
+    effectiveParams.fcHz,
+    wEstHz,
+    txSchemeLabel,
+    rxLabel,
+  ]);
 
   const channelIsActive =
     channelParams.awgnEnabled ||
@@ -1731,28 +2347,50 @@ export default function App() {
                 />
 
                 <TxPanel
+                  activeScheme={activeTxScheme}
                   params={{ ...txParams, fcHz: effectiveParams.fcHz }}
                   metrics={modResult ? modResult.metrics : null}
+                  angleParams={{
+                    ...angleParams,
+                    scheme: activeTxScheme === 'pm' ? 'pm' : 'fm',
+                    acV: txParams.acV,
+                    fcHz: effectiveParams.fcHz,
+                  }}
+                  angleMetrics={angleModResult ? angleModResult.metrics : null}
                   wEstHz={wEstHz}
+                  onSelectScheme={handleSelectScheme}
                   onChange={handleTxParamChange}
+                  onAngleChange={handleAngleParamChange}
                   onLoadPresetA4={handleLoadPresetA4}
                   onLoadPresetA5={handleLoadPresetA5}
                   onLoadPresetSsbErr={handleLoadPresetSsbErr}
                   onLoadPresetVsb={handleLoadPresetVsb}
+                  onLoadPresetFm={handleLoadPresetFm}
+                  onLoadPresetPm={handleLoadPresetPm}
                 />
 
-                <RxPanel
-                  params={rxParams}
-                  metrics={demodResult ? demodResult.metrics : null}
-                  txScheme={txParams.scheme}
-                  fcHz={effectiveParams.fcHz}
-                  wEstHz={wEstHz}
-                  onChange={handleRxParamChange}
-                  onLoadPresetA7={handleLoadPresetA7}
-                  onLoadPresetA9Null={handleLoadPresetA9Null}
-                  onLoadPresetA10Squaring={handleLoadPresetA10Squaring}
-                  onLoadPresetA10Costas={handleLoadPresetA10Costas}
-                />
+                {!isAngle ? (
+                  <RxPanel
+                    params={rxParams}
+                    metrics={demodResult ? demodResult.metrics : null}
+                    txScheme={txParams.scheme}
+                    fcHz={effectiveParams.fcHz}
+                    wEstHz={wEstHz}
+                    onChange={handleRxParamChange}
+                    onLoadPresetA7={handleLoadPresetA7}
+                    onLoadPresetA9Null={handleLoadPresetA9Null}
+                    onLoadPresetA10Squaring={handleLoadPresetA10Squaring}
+                    onLoadPresetA10Costas={handleLoadPresetA10Costas}
+                  />
+                ) : (
+                  <AngleRxSidebarCard
+                    txScheme={activeTxScheme === 'pm' ? 'pm' : 'fm'}
+                    params={angleRxParams}
+                    summary={liveAngleDemod}
+                    kfHzPerV={angleModResult?.metrics.kfHzPerV ?? 5000}
+                    onChange={(patch) => setAngleRxParams((prev) => ({ ...prev, ...patch }))}
+                  />
+                )}
 
                 {/* Section 3: Channel (Chunk 5) */}
                 <div id="section-channel">
@@ -1762,8 +2400,11 @@ export default function App() {
                     scheme={txParams.scheme}
                     fcHz={effectiveParams.fcHz}
                     realWorldFcHz={realWorldFcHz}
-                    btHz={channelResult?.metrics.preBpfBandwidthHz ?? 2 * wEstHz}
-                    isEnvelopeDetector={rxParams.type === 'envelope'}
+                    btHz={
+                      channelResult?.metrics.preBpfBandwidthHz ??
+                      (angleModResult ? angleModResult.metrics.carsonBwHz : 2 * wEstHz)
+                    }
+                    isEnvelopeDetector={!isAngle && rxParams.type === 'envelope'}
                     onChange={handleChannelParamChange}
                     onPresetN7Dsb={handlePresetN7Dsb}
                     onPresetN7Ssb={handlePresetN7Ssb}
@@ -1791,7 +2432,7 @@ export default function App() {
 
                   {/* Spectrum controls */}
                   <div className="flex flex-wrap items-center gap-2 text-xs">
-                    {modulatedAnalysis && (
+                    {(modulatedAnalysis || angleAnalysis) && (
                       <div className="flex flex-wrap items-center border border-slate-200 rounded-md p-0.5 bg-slate-50">
                         <button
                           type="button"
@@ -1930,7 +2571,7 @@ export default function App() {
                       heightPx={190}
                     />
 
-                    {/* Modulated passband s(t) with envelope overlay */}
+                    {/* Modulated passband s(t) with envelope overlay (Step 1 linear OR Step 2 angle) */}
                     {modResult && modulatedAnalysis && (
                       <div className="space-y-1">
                         <div className="flex items-center justify-end px-1">
@@ -1954,6 +2595,171 @@ export default function App() {
                           heightPx={240}
                         />
                       </div>
+                    )}
+
+                    {/* Step 2 Angle Modulated s(t) + Instantaneous Frequency f_i(t) + Instantaneous Phase phi(t) */}
+                    {angleModResult && angleAnalysis && (
+                      <>
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-end px-1">
+                            <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={showEnvelopeOverlay}
+                                onChange={(e) => setShowEnvelopeOverlay(e.target.checked)}
+                                className="accent-blue-600"
+                              />
+                              <span>Show constant +/-Ac envelope</span>
+                            </label>
+                          </div>
+                          <PlotCanvas
+                            testId="plot-modulated-time"
+                            title={`Modulated Signal s(t) — ${txSchemeLabel}`}
+                            subtitle={`fc = ${(angleModResult.fcHz / 1000).toFixed(1)} kHz · Constant Ac = ${angleModResult.metrics.acV.toFixed(2)} V (ripple ${angleModResult.metrics.envelopeRipplePct.toFixed(2)}%) · Df = ${(angleModResult.metrics.deltaFTheoryHz / 1000).toFixed(2)} kHz`}
+                            xLabel="Time (ms)"
+                            yLabel="Amplitude (V)"
+                            series={angleTimeSeries}
+                            heightPx={225}
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <PlotCanvas
+                            testId="plot-inst-freq"
+                            title="Instantaneous Frequency f_i(t)"
+                            subtitle={
+                              angleModResult.scheme === 'fm'
+                                ? `f_i(t) = fc + kf m(t) · Df = ${(angleModResult.metrics.deltaFMeasuredHz / 1000).toFixed(2)} kHz`
+                                : `f_i(t) = fc + (kp/2pi) dm/dt · Df = ${(angleModResult.metrics.deltaFMeasuredHz / 1000).toFixed(2)} kHz`
+                            }
+                            xLabel="Time (ms)"
+                            yLabel="Frequency (kHz)"
+                            series={[
+                              {
+                                label: 'f_i(t)',
+                                x: signalAnalysis.tMs.subarray(0, angleAnalysis.instFreqKhzDisp.length),
+                                y: angleAnalysis.instFreqKhzDisp,
+                                color: '#1D4ED8',
+                                lineWidth: 1.75,
+                              },
+                            ]}
+                            markers={[
+                              {
+                                axis: 'y',
+                                value: angleModResult.fcHz / 1000,
+                                label: `fc (${(angleModResult.fcHz / 1000).toFixed(1)} kHz)`,
+                                color: '#64748B',
+                              },
+                            ]}
+                            heightPx={205}
+                          />
+                          <PlotCanvas
+                            testId="plot-inst-phase"
+                            title="Instantaneous Phase Deviation phi(t)"
+                            subtitle={
+                              angleModResult.scheme === 'fm'
+                                ? `phi(t) = 2 pi kf int m dt · peak = +/-${angleModResult.metrics.peakPhaseDevRad.toFixed(2)} rad (${angleModResult.metrics.peakPhaseDevDeg.toFixed(1)} deg)`
+                                : `phi(t) = kp m(t) · peak = +/-${angleModResult.metrics.peakPhaseDevRad.toFixed(2)} rad (${angleModResult.metrics.peakPhaseDevDeg.toFixed(1)} deg)`
+                            }
+                            xLabel="Time (ms)"
+                            yLabel="Phase phi(t) (rad)"
+                            series={[
+                              {
+                                label: 'phi(t)',
+                                x: signalAnalysis.tMs.subarray(0, angleAnalysis.phaseDevRadDisp.length),
+                                y: angleAnalysis.phaseDevRadDisp,
+                                color: '#7C3AED',
+                                lineWidth: 1.75,
+                              },
+                            ]}
+                            markers={[
+                              { axis: 'y', value: 0, label: '0 rad', color: '#94A3B8' },
+                            ]}
+                            heightPx={205}
+                          />
+                        </div>
+
+                        {liveAngleDemod && activeSignal && !audioChainResult && (
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-slate-600">
+                              <div
+                                className="flex flex-wrap items-center gap-1.5"
+                                data-testid="angle-audio-recovery-controls"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => handlePlayAudio('orig')}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
+                                    playingSource === 'orig'
+                                      ? 'bg-teal-600 text-white border-teal-600'
+                                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <Volume2 className="w-3 h-3" aria-hidden="true" />
+                                  <span>Play m(t)</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handlePlayAudio('rec')}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors ${
+                                    playingSource === 'rec'
+                                      ? 'bg-blue-600 text-white border-blue-600'
+                                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <Volume2 className="w-3 h-3" aria-hidden="true" />
+                                  <span>Play m_hat(t)</span>
+                                </button>
+                                {playingSource !== 'none' && (
+                                  <button
+                                    type="button"
+                                    onClick={stopAudioPlayback}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-red-200 bg-red-50 text-red-700 text-[11px] font-medium hover:bg-red-100"
+                                  >
+                                    <Square className="w-2.5 h-2.5" aria-hidden="true" />
+                                    <span>Stop</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={handleExportRecoveredWav}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 bg-white text-slate-700 text-[11px] font-medium hover:bg-slate-50"
+                                >
+                                  <Download className="w-3 h-3" aria-hidden="true" />
+                                  <span>Export WAV</span>
+                                </button>
+                              </div>
+                              <span className="font-mono text-[11px] text-slate-500">
+                                {liveAngleDemod.statusBadge}
+                              </span>
+                            </div>
+                            <PlotCanvas
+                              testId="plot-angle-rx-recovered"
+                              title={`Receiver Output: ${liveAngleDemod.modeLabel} vs Original m(t)`}
+                              subtitle={`r = ${liveAngleDemod.correlation.toFixed(4)} · RMS err = ${liveAngleDemod.rmsErrorPct.toFixed(2)}% · ${liveAngleDemod.extraNote}`}
+                              xLabel="Time (ms)"
+                              yLabel="Amplitude (V)"
+                              series={[
+                                {
+                                  label: 'Original m(t)',
+                                  x: signalAnalysis.tMs.subarray(0, signalAnalysis.displayLen),
+                                  y: activeSignal.samples.subarray(0, signalAnalysis.displayLen),
+                                  color: '#64748B',
+                                  dashed: true,
+                                },
+                                {
+                                  label: `${liveAngleDemod.modeLabel} m_hat(t)`,
+                                  x: signalAnalysis.tMs.subarray(0, signalAnalysis.displayLen),
+                                  y: liveAngleDemod.recovered.subarray(0, signalAnalysis.displayLen),
+                                  color: '#059669',
+                                  lineWidth: 1.75,
+                                },
+                              ]}
+                              heightPx={195}
+                            />
+                          </div>
+                        )}
+                      </>
                     )}
 
                     {/* Spectrum plot: Modulated s(t) / Pre-BPF v2(t) / Channel r(t) / Message m(t) */}
@@ -2021,6 +2827,58 @@ export default function App() {
                           heightPx={255}
                         />
                       </div>
+                    ) : showModSpectrum && angleAnalysis ? (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between px-1 text-xs text-slate-600">
+                          <span>
+                            {angleAnalysis.viewingChannel
+                              ? `Post-channel received angle signal r(t) (${channelLabel})`
+                              : oneSidedSpec
+                                ? 'Y-axis: One-sided peak amplitude (V) · Amber markers show Carson band fc +/- BT/2'
+                                : 'Y-axis: Two-sided Fourier line weight (V) (= 1/2 of one-sided peak)'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setZoomAroundFc((z) => !z)}
+                            className="text-blue-600 hover:text-blue-800 font-medium underline underline-offset-2"
+                          >
+                            {zoomAroundFc ? 'Show full Nyquist band' : 'Zoom around fc'}
+                          </button>
+                        </div>
+                        <PlotCanvas
+                          testId="plot-modulated-spectrum"
+                          title={
+                            angleAnalysis.viewingChannel
+                              ? `Received Channel Spectrum r(t) — ${channelLabel}`
+                              : `Spectrum of modulated signal s(t) — ${txSchemeLabel}`
+                          }
+                          subtitle={`${oneSidedSpec ? 'One-sided peak amplitude' : 'Two-sided Fourier line weight'} · N_FFT = ${angleAnalysis.spec.nFft} · df = ${angleAnalysis.spec.dfHz.toFixed(1)} Hz · Carson BT = ${(angleModResult!.metrics.carsonBwHz / 1000).toFixed(2)} kHz`}
+                          xLabel="Frequency (kHz)"
+                          yLabel={
+                            effectiveParams.spectrumScale === 'db'
+                              ? 'Magnitude (dB)'
+                              : oneSidedSpec
+                                ? 'One-sided Peak (V)'
+                                : 'Two-sided Weight (V)'
+                          }
+                          series={[
+                            {
+                              label: angleAnalysis.viewingChannel
+                                ? 'abs R(f) received'
+                                : oneSidedSpec
+                                  ? 'abs S(f) (1-sided)'
+                                  : 'abs S(f) (2-sided)',
+                              x: angleAnalysis.fKhz,
+                              y: angleAnalysis.specY,
+                              color: angleAnalysis.viewingChannel ? '#7C3AED' : '#1D4ED8',
+                              lineWidth: 1.6,
+                            },
+                          ]}
+                          markers={angleAnalysis.markers}
+                          yRange={effectiveParams.spectrumScale === 'db' ? [-90, 25] : undefined}
+                          heightPx={255}
+                        />
+                      </div>
                     ) : spectrumView === 'demodulated' && demodAnalysis ? (
                       <PlotCanvas
                         testId="plot-demod-spectrum"
@@ -2075,6 +2933,36 @@ export default function App() {
                         yRange={effectiveParams.spectrumScale === 'db' ? [-90, 20] : undefined}
                         heightPx={235}
                       />
+                    )}
+
+                    {/* S2-09 Spectrum Waterfall (STFT, Hann, dB colour bar) for EVERY modulation scheme */}
+                    {waterfallSource && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between px-1 text-xs text-slate-600">
+                          <span className="font-medium text-slate-700">
+                            Time-Frequency Waterfall (STFT, Hann window)
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="toggle-waterfall-btn"
+                            onClick={() => setShowWaterfall((v) => !v)}
+                            className="text-blue-600 hover:text-blue-800 font-medium underline underline-offset-2"
+                          >
+                            {showWaterfall ? 'Hide Waterfall' : 'Show Waterfall'}
+                          </button>
+                        </div>
+                        {showWaterfall && (
+                          <WaterfallCanvas
+                            testId="waterfall-canvas"
+                            samples={waterfallSource.samples}
+                            fsHz={waterfallSource.fsHz}
+                            fcHz={waterfallSource.fcHz}
+                            btHz={waterfallSource.btHz}
+                            title={waterfallSource.title}
+                            heightPx={225}
+                          />
+                        )}
+                      </div>
                     )}
 
                     {/* Original m(t) vs Demodulated m_hat(t) Time-Domain Comparison + Audio Recovery */}
@@ -2235,8 +3123,8 @@ export default function App() {
 
                         <PlotCanvas
                           testId="plot-audio-demod-time"
-                          title={`Complex-Envelope Baseband Audio Recovery (first 100 ms) — ${txSchemeLabel} -> ${rxLabel}`}
-                          subtitle={`Full clip: ${audioChainResult.durationSec.toFixed(2)} s @ ${(audioChainResult.workFsHz / 1000).toFixed(2)} kHz · RMS err = ${audioChainResult.rmsErrorPct.toFixed(2)}% · corr = ${audioChainResult.correlation.toFixed(4)}`}
+                          title={`Complex-Envelope Baseband Audio Recovery (first 100 ms) — ${txSchemeLabel} -> ${audioChainResult.angleDemodLabel ?? rxLabel}`}
+                          subtitle={`Full clip: ${audioChainResult.durationSec.toFixed(2)} s @ ${(audioChainResult.workFsHz / 1000).toFixed(2)} kHz · RMS err = ${audioChainResult.rmsErrorPct.toFixed(2)}% · corr = ${audioChainResult.correlation.toFixed(4)}${audioChainResult.angleDeltaFHz !== undefined ? ` · Df = ${(audioChainResult.angleDeltaFHz / 1000).toFixed(2)} kHz · D = ${(audioChainResult.angleDeviationD ?? 0).toFixed(2)}` : ''}`}
                           xLabel="Time (ms)"
                           yLabel="Amplitude (V)"
                           series={[
@@ -2281,6 +3169,16 @@ export default function App() {
                           <span>
                             Corr r: <strong>{audioChainResult.correlation.toFixed(4)}</strong>
                           </span>
+                          {audioChainResult.angleDeltaFHz !== undefined && (
+                            <span>
+                              Df: <strong>{(audioChainResult.angleDeltaFHz / 1000).toFixed(2)} kHz</strong>{' '}
+                              (D = {(audioChainResult.angleDeviationD ?? 0).toFixed(2)}
+                              {audioChainResult.anglePllLocked !== undefined
+                                ? `, PLL ${audioChainResult.anglePllLocked ? 'LOCKED' : 'UNLOCKED'}`
+                                : ''}
+                              )
+                            </span>
+                          )}
                           {channelParams.awgnEnabled && (
                             <>
                               <span>
@@ -2394,6 +3292,175 @@ export default function App() {
                         usbAmpV={modulatedAnalysis.usbAmpMeas}
                         lsbAmpV={modulatedAnalysis.lsbAmpMeas}
                       />
+                    )}
+                    {angleModResult && angleAnalysis && (
+                      <PhasorPlot
+                        scheme={angleModResult.scheme}
+                        iEnv={angleModResult.iEnv}
+                        qEnv={angleModResult.qEnv}
+                        carrierAmpV={angleAnalysis.carrAmpMeas}
+                        usbAmpV={angleAnalysis.usbAmpMeas}
+                        lsbAmpV={angleAnalysis.lsbAmpMeas}
+                      />
+                    )}
+
+                    {/* Step 2 Angle Modulation Readouts Table + Interactive Property & Duality Lab Deck */}
+                    {angleModResult && activeSignal && (
+                      <>
+                        <div
+                          data-testid="angle-readouts-table"
+                          className="bg-white border border-slate-200 rounded-lg overflow-hidden"
+                        >
+                          <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between">
+                            <h3 className="text-sm font-semibold text-slate-900">
+                              Measured vs. Theory Angle Modulation Readouts (1 ohm Load)
+                            </h3>
+                            <span className="text-xs font-mono tabular-nums text-slate-500">
+                              fc = {(angleModResult.fcHz / 1000).toFixed(1)} kHz · fs/2 ={' '}
+                              {(angleModResult.fsHz / 2000).toFixed(1)} kHz
+                            </span>
+                          </div>
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse text-xs">
+                              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                                <tr>
+                                  <th className="py-2 px-4 font-semibold">Quantity</th>
+                                  <th className="py-2 px-4 font-semibold">Measured (from sim)</th>
+                                  <th className="py-2 px-4 font-semibold">Theory</th>
+                                  <th className="py-2 px-4 font-semibold">Difference / Note</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                                <tr>
+                                  <td className="py-2 px-4 font-sans font-medium text-slate-900">
+                                    Peak Frequency Deviation Df
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-900">
+                                    {(angleModResult.metrics.deltaFMeasuredHz / 1000).toFixed(3)} kHz
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-700">
+                                    {(angleModResult.metrics.deltaFTheoryHz / 1000).toFixed(3)} kHz
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-600">
+                                    {formatDiffPct(
+                                      angleModResult.metrics.deltaFMeasuredHz / 1000,
+                                      angleModResult.metrics.deltaFTheoryHz / 1000,
+                                      'kHz',
+                                      3,
+                                    )}
+                                  </td>
+                                </tr>
+                                <tr>
+                                  <td className="py-2 px-4 font-sans font-medium text-slate-900">
+                                    {angleModResult.scheme === 'fm'
+                                      ? 'FM Modulation Index beta_f = Df / fm'
+                                      : 'PM Modulation Index beta_p = kp max|m|'}
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-900">
+                                    {angleModResult.scheme === 'fm'
+                                      ? (angleModResult.metrics.betaF ?? 0).toFixed(3)
+                                      : (angleModResult.metrics.betaP ?? 0).toFixed(3)}{' '}
+                                    rad
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-700">
+                                    D = Df / W = {angleModResult.metrics.deviationRatioD.toFixed(3)}
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-600">
+                                    {angleModResult.scheme === 'fm'
+                                      ? `kf = ${angleModResult.metrics.kfHzPerV.toFixed(1)} Hz/V (${angleModResult.metrics.kfRadPerSecPerV.toFixed(0)} rad/s/V)`
+                                      : `kp = ${angleModResult.metrics.kpRadPerV.toFixed(2)} rad/V`}
+                                  </td>
+                                </tr>
+                                <tr>
+                                  <td className="py-2 px-4 font-sans font-medium text-slate-900">
+                                    Peak Phase Deviation max|phi(t)|
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-900">
+                                    {angleModResult.metrics.peakPhaseDevRad.toFixed(3)} rad
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-700">
+                                    {angleModResult.metrics.peakPhaseDevDeg.toFixed(1)} deg
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-600">
+                                    {angleModResult.metrics.peakPhaseDevRad < 0.3
+                                      ? 'Narrowband regime (|phi| << 1 rad)'
+                                      : 'Wideband / non-small-angle regime'}
+                                  </td>
+                                </tr>
+                                <tr>
+                                  <td className="py-2 px-4 font-sans font-medium text-slate-900">
+                                    Constant Envelope abs(s_tilde(t))
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-900">
+                                    {angleModResult.metrics.envelopeMeanV.toFixed(4)} V
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-700">
+                                    {angleModResult.metrics.acV.toFixed(4)} V
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-600">
+                                    ripple = {angleModResult.metrics.envelopeRipplePct.toFixed(3)}% (constant)
+                                  </td>
+                                </tr>
+                                <tr>
+                                  <td className="py-2 px-4 font-sans font-medium text-slate-900">
+                                    Constant Transmitted Power Ps = Ac^2 / 2
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-900">
+                                    {angleModResult.metrics.psMeasuredWatt.toFixed(4)} W
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-700">
+                                    {angleModResult.metrics.psTheoryWatt.toFixed(4)} W
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-600">
+                                    {formatDiffPct(
+                                      angleModResult.metrics.psMeasuredWatt,
+                                      angleModResult.metrics.psTheoryWatt,
+                                      'W',
+                                      4,
+                                    )}{' '}
+                                    (invariant to m(t))
+                                  </td>
+                                </tr>
+                                <tr>
+                                  <td className="py-2 px-4 font-sans font-medium text-slate-900">
+                                    Occupied 98% BW vs Carson BT
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-900">
+                                    {angleAnalysis
+                                      ? `${(angleAnalysis.occBw98.bw98Hz / 1000).toFixed(3)} kHz`
+                                      : '—'}
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-700">
+                                    {(angleModResult.metrics.carsonBwHz / 1000).toFixed(3)} kHz (Carson)
+                                  </td>
+                                  <td className="py-2 px-4 text-slate-600">
+                                    {angleAnalysis
+                                      ? `${angleAnalysis.occBw98.powerInCarsonPct.toFixed(1)}% power in Carson · W=${(wEstHz / 1000).toFixed(2)} kHz`
+                                      : `W = ${(wEstHz / 1000).toFixed(2)} kHz`}
+                                  </td>
+                                </tr>
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+
+                        <AngleLabDeck
+                          messageSamples={activeSignal.samples}
+                          rxSignalSamples={
+                            channelResult ? channelResult.rxInputSamples : angleModResult.samples
+                          }
+                          tSec={activeSignal.tSec}
+                          wEstHz={
+                            effectiveParams.signalType === 'audio'
+                              ? Math.min(activeSignal.fsHz * 0.4, 4000)
+                              : wEstHz
+                          }
+                          fFundamentalHz={fFundamentalHz}
+                          angleResult={angleModResult}
+                          displayLen={signalAnalysis.displayLen}
+                          onSetToneBeta={handleSetToneBeta}
+                        />
+                      </>
                     )}
 
                     {/* Measured vs Theory Modulation Readouts (1 ohm Load) */}
@@ -2862,7 +3929,7 @@ export default function App() {
                     )}
 
                     {/* Baseband media readout table */}
-                    {!modResult && (
+                    {!modResult && !angleModResult && (
                       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
                         <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between">
                           <h3 className="text-sm font-semibold text-slate-900">
@@ -2906,6 +3973,8 @@ export default function App() {
         )}
 
         {activeTab === 'transforms' && <TransformsLab key={resetNonce} />}
+
+        {activeTab === 'tuner' && <TunerLabTab key={resetNonce} />}
 
         {activeTab === 'theory' && <TheoryCheckTab />}
       </main>
