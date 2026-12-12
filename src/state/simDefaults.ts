@@ -73,14 +73,32 @@ export const COURSE_WARN_NOTES: CourseWarnNote[] = [
   {
     id: 'WARN-FM-THRESH',
     chapter: 'Ch 4 (FM Threshold / N11)',
-    topic: 'FM threshold collapse',
-    note: 'High-SNR FM Figure of Merit formulas hold only above threshold (SNR_pre > ~10 dB). Below threshold (e.g. N11 at -7 dB), output SNR collapses due to click noise.',
+    topic: 'FM threshold collapse & limiter warning',
+    note: 'High-SNR FM Figure of Merit formulas hold only above threshold (SNR_pre > ~10 dB). Below threshold (e.g. N11 at -7 dB), phase-encirclement click noise collapses output SNR and a hard limiter cannot prevent collapse.',
+  },
+  {
+    id: 'WARN-FRIIS-LINEAR',
+    chapter: 'Ch 4 (Friis Cascade / N6)',
+    topic: 'Linear ratios vs dB in Friis formula',
+    note: 'Friis noise factor F_total = F1 + (F2 - 1)/G1 + (F3 - 1)/(G1*G2) MUST use LINEAR noise factors F = 10^(NF/10) and linear gains G = 10^(G_dB/10). Plugging dB values directly yields an invalid result.',
+  },
+  {
+    id: 'WARN-AM-RX-BW',
+    chapter: 'Ch 4 (AM Receiver Example)',
+    topic: 'Assumed noise bandwidth (10 kHz)',
+    note: 'The course AM receiver link example specifies Pt = 50 kW, L = 110 dB, Gt = 6 dBi, Gr = 0 dBi, RF gain 20 dB, NF 18 dB, sensitivity -100 dBW, and required SNR >= 20 dB, but omits noise bandwidth B. The simulator defaults to B = 10 kHz (editable, labeled "assumed, not from the slides").',
+  },
+  {
+    id: 'WARN-CARSON-SMALL-D',
+    chapter: 'Ch 3 & Ch 4 (Carson / N10)',
+    topic: 'Carson bandwidth rule for small D < 1',
+    note: 'Carson rule B_T = 2(D + 1)W is accurate for wideband FM (D >= 1) and approximate when D < 1 (such as N10 with +7 dB pre-emphasis gain where D = 0.85). The simulator explicitly flags D < 1.',
   },
   {
     id: 'WARN-BASEBAND-ENV',
-    chapter: 'Simulation Modes (Audio)',
+    chapter: 'Simulation Modes (Audio / Video)',
     topic: 'Baseband envelope detection',
-    note: 'In complex-envelope baseband audio mode, envelope detection computes |complex envelope| minus DC. Diode + RC carrier ripple and diagonal clipping are observable in passband mode only.',
+    note: 'In complex-envelope baseband audio and video raster modes, envelope detection computes |complex envelope| minus DC. Diode + RC carrier ripple and diagonal clipping are observable in passband mode only.',
   },
   {
     id: 'WARN-ASSUMPTIONS',

@@ -36,6 +36,44 @@ import {
   simulatePhaseNoiseMultiplication,
 } from './fmGeneration';
 import {
+  computeN10Design,
+  EMPHASIS_PRESETS,
+  N10_DEFAULT_INPUT,
+  simulatePreDeEmphasis,
+  theoreticalDeEmphasisGain,
+} from './emphasis';
+import {
+  evaluateDeviationDoublingTradeoff,
+  evaluateN11Scenario,
+  measureAngleOutputNoisePsd,
+  N11_DEFAULT_SCENARIO,
+  simulateFmClickDemo,
+} from './fmNoise';
+import {
+  evaluateFriisCascade,
+  evaluateLinkBudgetScenario,
+  FRIIS_PRESETS,
+  LINK_BUDGET_PRESETS,
+} from './linkBudget';
+import {
+  createDefaultReceiverChainParams,
+  evaluateReceiverChain,
+} from './receiverChain';
+import {
+  buildSchemeComparison,
+  computeShannonCapacity,
+  COURSE_SYSTEM_PRESETS,
+  createDefaultSchemeComparisonParams,
+  getCoursePresetById,
+  recommendSchemes,
+} from './schemeComparison';
+import { evaluateAllSchemesSnr, evaluateSingleSchemeSnr } from './snrExplorer';
+import {
+  generateTestPatternFrame,
+  processVideoFrameRaster,
+  type VideoScheme,
+} from './videoRaster';
+import {
   KT0_DBM_PER_HZ,
   TOLERANCE_CLOSED_FORM_PCT,
   TOLERANCE_SIMULATION_PCT,
@@ -65,6 +103,7 @@ import {
   demodulateCostasLoop,
   demodulateEnvelope,
   demodulateSquaringLoop,
+  type DemodulatorParams,
   type TxDemodMetadata,
 } from './demodulators';
 import {
@@ -78,6 +117,7 @@ import {
   modulateVsb,
   ssbFilterSharpnessRatio,
   ssbImageRejectionTheoryDb,
+  type ModulatorParams,
 } from './modulators';
 import {
   amplifierStage,
@@ -1632,8 +1672,8 @@ export function runTestA10(): TheoryCheckRow {
   };
 }
 
-/** A10b: DSB-SC Carrier Recovery — Squaring Loop (2fc line, /2, 180 deg ambiguity) & Costas Loop (0 deg vs 180 deg lock). */
-export function runTestA10b(): TheoryCheckRow {
+/** X5 (formerly A10b): DSB-SC Carrier Recovery — Squaring Loop (2fc line, /2, 180 deg ambiguity) & Costas Loop (0 deg vs 180 deg lock). */
+export function runTestX5(): TheoryCheckRow {
   const fsHz = 409600;
   const n = 16384; // 40 ms
   const fmHz = 1000;
@@ -1694,8 +1734,8 @@ export function runTestA10b(): TheoryCheckRow {
     c145Dist180 < 2.0;
 
   return {
-    id: 'A10b',
-    group: 'A',
+    id: 'X5',
+    group: 'X',
     title: 'DSB-SC Carrier Recovery: Squaring Loop (2fc, /2) & Costas Loop (0/180 deg lock)',
     expected: 'Sq-Loop: 2fc line = 1.000 V, locks to 35 deg (r=+1 / inv r=-1); Costas: 35 deg -> 0 deg lock (+m), 145 deg -> 180 deg lock (-m)',
     actual: `Sq-Loop: 2fc=${(sqNorm.metrics.squarer2fcMeasuredV ?? 0).toFixed(3)} V, err=${sqErrDeg.toFixed(2)} deg (r=${sqNorm.metrics.correlation.toFixed(4)} / inv ${sqInv.metrics.correlation.toFixed(4)}); Costas: 35 deg err=${c35ErrDeg.toFixed(2)} deg (r=${costas35.metrics.correlation.toFixed(4)}), 145 deg -> 180 deg (r=${costas145.metrics.correlation.toFixed(4)})`,
@@ -3058,7 +3098,640 @@ export function runTestY5(): TheoryCheckRow {
   };
 }
 
-/** Run all Theory Check tests implemented through Step 2 Chunk 4 (56 vectors: F1-F11, A1-A17 + A10b, B1-B10, N1-N7, N9, X1-X4, Y1-Y5). */
+/**
+ * N8: Figure of Merit F = SNR_post / SNR_ref measured from calibrated simulation:
+ * AM (mu=1 tone) = 1/3 (-4.77 dB), DSB-SC = 1 (0 dB), SSB = 1 (0 dB, +3.01 dB pre-detection vs DSB-SC),
+ * FM (D=2 sine) = 6 (+7.78 dB; tone formula F = 1.5*D^2 also checked at D=3 -> 13.5),
+ * PM (kp=2 rad/V, Pm=0.5 W) = kp^2*Pm = 2 (+3.01 dB).
+ * Uses a 1.0 s window (N = 65536, 2*W*T = 4096 DOF, fs/fm = 256) at SNR_ref = 36 dB to
+ * eliminate AM exact-zero trough rectification bias and achieve <= 0.3 dB accuracy.
+ */
+export function runTestN8(): TheoryCheckRow {
+  const snap = evaluateAllSchemesSnr({
+    snrRefDb: 36,
+    amMu: 1.0,
+    fmDeviationRatioD: 2.0,
+    pmKpRadPerV: 2.0,
+    fmToneHz: 256,
+    wHz: 2048,
+    numSamples: 65536,
+    fsHz: 65536,
+    seed: 3174,
+  });
+
+  // Also check FM tone scaling F = 1.5 * D^2 at D = 3 (theory 13.50 = +11.30 dB)
+  const fmD3 = evaluateSingleSchemeSnr('fm', snap.byId.baseband.n0OneSidedWPerHz, {
+    ...snap.params,
+    fmDeviationRatioD: 3.0,
+  });
+
+  const am = snap.byId.am;
+  const dsb = snap.byId.dsb_sc;
+  const ssb = snap.byId.ssb;
+  const fm2 = snap.byId.fm;
+  const pm = snap.byId.pm;
+
+  const amErrDb = Math.abs(am.fomDiffDb);
+  const ssbPreErrDb = Math.abs(snap.ssbVsDsbPreGainMeasuredDb - 3.0103);
+  const ssbPostDiffDb = Math.abs(snap.ssbVsDsbPostDiffMeasuredDb);
+  const maxFomErrDb = Math.max(
+    amErrDb,
+    Math.abs(dsb.fomDiffDb),
+    Math.abs(ssb.fomDiffDb),
+    Math.abs(fm2.fomDiffDb),
+    Math.abs(fmD3.fomDiffDb),
+    Math.abs(pm.fomDiffDb),
+  );
+
+  const tolDb = 0.3;
+  const pass = amErrDb <= tolDb && maxFomErrDb <= tolDb && ssbPreErrDb <= tolDb && ssbPostDiffDb <= tolDb;
+
+  return {
+    id: 'N8',
+    group: 'N',
+    title: 'Figure of Merit F Measured vs Theory (AM, DSB-SC, SSB, FM 1.5 D^2, PM kp^2 Pm)',
+    expected:
+      'AM(mu=1)=0.333 (-4.77 dB); DSB=1.00; SSB=1.00 (+3.01 dB pre vs DSB); FM(D=2)=6.00 (+7.78 dB), FM(D=3)=13.50; PM(kp=2)=2.00 (+3.01 dB)',
+    actual: `AM=${am.fomMeasuredLinear.toFixed(3)} (${am.fomMeasuredDb.toFixed(2)} dB), DSB=${dsb.fomMeasuredLinear.toFixed(2)}, SSB=${ssb.fomMeasuredLinear.toFixed(2)} (pre +${snap.ssbVsDsbPreGainMeasuredDb.toFixed(2)} dB), FM(D=2)=${fm2.fomMeasuredLinear.toFixed(2)} (+${fm2.fomMeasuredDb.toFixed(2)} dB), FM(D=3)=${fmD3.fomMeasuredLinear.toFixed(2)}, PM=${pm.fomMeasuredLinear.toFixed(2)} (+${pm.fomMeasuredDb.toFixed(2)} dB)`,
+    diff: `AM err ${amErrDb.toFixed(2)} dB, max F err ${maxFomErrDb.toFixed(2)} dB, SSB pre err ${ssbPreErrDb.toFixed(2)} dB`,
+    tolerance: '0.3 dB (sim)',
+    status: pass ? 'PASS' : 'FAIL',
+    methodNote:
+      'Measured via 1.0 s complex-baseband simulation (N=65536, 2*W*T=4096 DOF, fs/fm=256, SNR_ref=36 dB) to avoid AM mu=1 trough-rectification bias.',
+  };
+}
+
+/**
+ * N10: FM Design with and without 7 dB processing gain:
+ * Pm = 1 W, W = 50 kHz, SNR_pre = 14 dB (25.1), req SNR_post = 30 dB:
+ *   D = 1.60, B_T ~ 260 kHz; with 7 dB gain (req 23 dB): D = 0.85, B_T ~ 185 kHz (Carson approx for D < 1).
+ */
+export function runTestN10(): TheoryCheckRow {
+  const res = computeN10Design(N10_DEFAULT_INPUT);
+  const d1Err = Math.abs(res.withoutGain.dSolution - 1.60);
+  const bt1ErrPct = relativeErrorPct(res.withoutGain.carsonBtHz, 260000);
+  const d2Err = Math.abs(res.withGain.dSolution - 0.85);
+  const bt2ErrPct = relativeErrorPct(res.withGain.carsonBtHz, 185000);
+
+  const pass =
+    d1Err <= 0.01 &&
+    bt1ErrPct <= 1.0 &&
+    d2Err <= 0.01 &&
+    bt2ErrPct <= 1.0 &&
+    !res.withoutGain.carsonSmallDWarning &&
+    res.withGain.carsonSmallDWarning;
+
+  return {
+    id: 'N10',
+    group: 'N',
+    title: 'FM System Design (SNR_post = 6 D^2 (D+1) Pm SNR_pre) With & Without 7 dB Gain',
+    expected:
+      'No gain (30 dB): D = 1.60, B_T ~ 260 kHz; +7 dB gain (23 dB): D = 0.85, B_T ~ 185 kHz (Carson D < 1 warn)',
+    actual: `No gain: D = ${res.withoutGain.dSolution.toFixed(2)}, B_T = ${(res.withoutGain.carsonBtHz / 1000).toFixed(1)} kHz; +7 dB: D = ${res.withGain.dSolution.toFixed(2)}, B_T = ${(res.withGain.carsonBtHz / 1000).toFixed(1)} kHz (D<1 warn=${res.withGain.carsonSmallDWarning})`,
+    diff: `max D diff ${Math.max(d1Err, d2Err).toFixed(3)}, max B_T diff ${Math.max(bt1ErrPct, bt2ErrPct).toFixed(2)}%`,
+    tolerance: '0.01 D / 1% B_T',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/**
+ * N11: DSB-SC vs FM Threshold Failure Check:
+ * W = 15 kHz, B_T = 500 kHz, loss = 80 dB, N0 = 5e-10 W/Hz, Pt = 5 kW, Pm = 3 W:
+ * P_R = 5e-5 W, SNR_ref = 6.67 (8.2 dB), DSB post = 8.2 dB (fails 20 dB);
+ * FM kf = 1.5e5 rad/s/V = 23.87 kHz/V: F = 22.8, high-SNR post = 21.8 dB (passes formula),
+ * but SNR_pre = -7.0 dB in 500 kHz (below threshold -> warning required).
+ */
+export function runTestN11(): TheoryCheckRow {
+  const res = evaluateN11Scenario(N11_DEFAULT_SCENARIO);
+  const prErrPct = relativeErrorPct(res.prWatt, 5e-5);
+  const refErrPct = relativeErrorPct(res.snrRefLinear, 20 / 3);
+  const kfErrPct = relativeErrorPct(res.kfHzPerV, 23873.24146);
+  const fErrPct = relativeErrorPct(res.fmFomLinear, 22.79726);
+  const postDiffDb = Math.abs(res.fmHighSnrPostDb - 21.82);
+  const preDiffDb = Math.abs(res.fmSnrPreDb - -6.99);
+
+  const pass =
+    prErrPct <= 0.1 &&
+    refErrPct <= 0.1 &&
+    kfErrPct <= 0.1 &&
+    fErrPct <= 0.2 &&
+    postDiffDb <= 0.1 &&
+    preDiffDb <= 0.1 &&
+    !res.dsbMeetsReq &&
+    res.fmHighSnrMeetsReq &&
+    res.fmBelowThresholdWarning;
+
+  return {
+    id: 'N11',
+    group: 'N',
+    title: 'FM High-SNR Formula vs Pre-Detection Threshold Failure (DSB 8.2 dB vs FM SNR_pre = -7 dB)',
+    expected:
+      'P_R=5e-5 W, SNR_ref=6.67 (8.2 dB), DSB=8.2 dB (FAIL); FM kf=23.87 kHz/V -> F=22.8, post=21.8 dB, SNR_pre=-7.0 dB (BELOW THRESHOLD)',
+    actual: `P_R=${res.prWatt.toExponential(2)} W, SNR_ref=${res.snrRefLinear.toFixed(2)} (${res.snrRefDb.toFixed(2)} dB), DSB=${res.dsbPostDb.toFixed(2)} dB (pass=${res.dsbMeetsReq}); FM kf=${(res.kfHzPerV / 1000).toFixed(2)} kHz/V, F=${res.fmFomLinear.toFixed(2)}, post=${res.fmHighSnrPostDb.toFixed(2)} dB, SNR_pre=${res.fmSnrPreDb.toFixed(2)} dB (warn=${res.fmBelowThresholdWarning})`,
+    diff: `max err ${Math.max(prErrPct, refErrPct, fErrPct).toFixed(3)}%, SNR_pre diff ${preDiffDb.toFixed(2)} dB`,
+    tolerance: '0.2% / 0.1 dB + warn',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/**
+ * N12: Output Noise PSD measured from calibrated simulation:
+ * PM flat N0 / Ac^2 (total power 2 * W * N0 / Ac^2);
+ * FM parabolic N0 * f^2 / Ac^2 (total power 2 * W^3 * N0 / (3 * Ac^2), S(0.8W)/S(0.4W) = 4.0).
+ */
+export function runTestN12(): TheoryCheckRow {
+  const res = measureAngleOutputNoisePsd({
+    acV: 2.0,
+    n0OneSidedWPerHz: 1e-10,
+    wHz: 15000,
+    fsHz: 131072,
+    numSamples: 65536,
+    seed: 5120,
+  });
+
+  const pmRatioErrPct = relativeErrorPct(res.pmFlatnessRatioMeasured, 1.0);
+  const fmRatioErrPct = relativeErrorPct(res.fmParabolicRatioMeasured, 4.0);
+
+  const pass =
+    res.pmPowerErrPct <= 5.0 &&
+    res.fmPowerErrPct <= 5.0 &&
+    pmRatioErrPct <= 15.0 &&
+    fmRatioErrPct <= 15.0;
+
+  return {
+    id: 'N12',
+    group: 'N',
+    title: 'Output Noise PSD Measured: PM Flat (N0/Ac^2) vs FM Parabolic (N0 f^2/Ac^2)',
+    expected: `PM P_no = ${res.pmPowerTheory.toExponential(3)} rad^2 (flat ratio 1.00); FM P_no = ${res.fmPowerTheory.toExponential(3)} Hz^2 (parabolic ratio 4.00)`,
+    actual: `PM P_no = ${res.pmPowerMeasured.toExponential(3)} rad^2 (ratio ${res.pmFlatnessRatioMeasured.toFixed(2)}); FM P_no = ${res.fmPowerMeasured.toExponential(3)} Hz^2 (ratio ${res.fmParabolicRatioMeasured.toFixed(2)})`,
+    diff: `PM pow err ${res.pmPowerErrPct.toFixed(2)}%, FM pow err ${res.fmPowerErrPct.toFixed(2)}%, f^2 ratio err ${fmRatioErrPct.toFixed(1)}%`,
+    tolerance: '5% power / 15% Welch ratio (sim)',
+    status: pass ? 'PASS' : 'FAIL',
+    methodNote: 'Welch two-sided PSD measured from 65536-sample complex-baseband carrier + AWGN (Ac=2 V, W=15 kHz).',
+  };
+}
+
+/**
+ * Z1 (Extra): FM Threshold Click Collapse & Deviation-Doubling +6.02 dB Gain (S3-02).
+ */
+export function runTestZ1(): TheoryCheckRow {
+  const above = simulateFmClickDemo(18, 2.0, 7331);
+  const below = simulateFmClickDemo(4, 2.0, 7331);
+  const dev = evaluateDeviationDoublingTradeoff(8401);
+
+  const stepGains = dev.doublingRows
+    .map((r) => r.gainVsPrevDoublingDb)
+    .filter((v): v is number => v !== null);
+  const maxDoublingErrDb = Math.max(...stepGains.map((g) => Math.abs(g - 6.0206)));
+
+  const pass =
+    above.clickCount === 0 &&
+    below.clickCount >= 5 &&
+    below.thresholdPenaltyDb >= 6.0 &&
+    below.belowThreshold &&
+    !above.belowThreshold &&
+    maxDoublingErrDb <= 0.6;
+
+  return {
+    id: 'Z1',
+    group: 'Z',
+    title: 'FM Click-Noise Threshold Collapse (18 dB vs 4 dB) & Deviation-Doubling +6.02 dB Gain',
+    expected:
+      '18 dB: 0 clicks (above th); 4 dB: >=5 clicks & >=6 dB penalty; D doubling (0.5->1->2->4->8): +6.02 dB/step',
+    actual: `18 dB: ${above.clickCount} clicks (pen ${above.thresholdPenaltyDb.toFixed(1)} dB); 4 dB: ${below.clickCount} clicks (pen ${below.thresholdPenaltyDb.toFixed(1)} dB); doubling gains: ${stepGains.map((g) => `+${g.toFixed(2)}`).join(', ')} dB`,
+    diff: `max doubling err ${maxDoublingErrDb.toFixed(2)} dB`,
+    tolerance: '0.6 dB doubling / >=5 clicks below th',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/**
+ * Z2 (Extra): FM Pre-/De-Emphasis (75 us / 50 us), Flat Cascade & Measured Noise Reduction (S3-03).
+ */
+export function runTestZ2(): TheoryCheckRow {
+  const us = simulatePreDeEmphasis({
+    f3dBHz: EMPHASIS_PRESETS.us_75us.f3dBHz,
+    wHz: 15000,
+    bypass: false,
+    seed: 9123,
+  });
+  const eu = simulatePreDeEmphasis({
+    f3dBHz: EMPHASIS_PRESETS.eu_50us.f3dBHz,
+    wHz: 15000,
+    bypass: false,
+    seed: 9123,
+  });
+  const byp = simulatePreDeEmphasis({
+    f3dBHz: EMPHASIS_PRESETS.us_75us.f3dBHz,
+    wHz: 15000,
+    bypass: true,
+    seed: 9123,
+  });
+
+  const usTh = theoreticalDeEmphasisGain(15000, EMPHASIS_PRESETS.us_75us.f3dBHz).gainDb; // +13.20 dB
+  const euTh = theoreticalDeEmphasisGain(15000, EMPHASIS_PRESETS.eu_50us.f3dBHz).gainDb; // +10.17 dB
+  const usErrDb = Math.abs(us.snrImprovementMeasuredDb - usTh);
+  const euErrDb = Math.abs(eu.snrImprovementMeasuredDb - euTh);
+
+  const pass =
+    usErrDb <= 0.4 &&
+    euErrDb <= 0.4 &&
+    Math.abs(byp.snrImprovementMeasuredDb) <= 0.01 &&
+    us.maxCascadeRippleDb < 0.001 &&
+    eu.maxCascadeRippleDb < 0.001;
+
+  return {
+    id: 'Z2',
+    group: 'Z',
+    title: 'FM Pre-/De-Emphasis (75 us US & 50 us EU): Flat Cascade & Measured SNR Improvement',
+    expected: `75 us (2.12 kHz): +${usTh.toFixed(2)} dB; 50 us (3.18 kHz): +${euTh.toFixed(2)} dB; Bypass: 0.00 dB; |H_pe*H_de| ripple < 0.001 dB`,
+    actual: `75 us: +${us.snrImprovementMeasuredDb.toFixed(2)} dB; 50 us: +${eu.snrImprovementMeasuredDb.toFixed(2)} dB; Bypass: ${byp.snrImprovementMeasuredDb.toFixed(2)} dB; cascade ripple ${Math.max(us.maxCascadeRippleDb, eu.maxCascadeRippleDb).toExponential(1)} dB`,
+    diff: `75 us err ${usErrDb.toFixed(2)} dB, 50 us err ${euErrDb.toFixed(2)} dB`,
+    tolerance: '0.4 dB gain / 0.001 dB cascade',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/**
+ * Z3 (Extra): Link Budget & Friis NF Workbench (S3-04) reproducing N2, N3, N7,
+ * the AM Receiver slide example (10 kHz assumed BW), and Friis LNA-first vs Mixer-first cascades.
+ */
+export function runTestZ3(): TheoryCheckRow {
+  const n2Base = evaluateLinkBudgetScenario(LINK_BUDGET_PRESETS.n2_100mhz);
+  const n2Gain = evaluateLinkBudgetScenario(LINK_BUDGET_PRESETS.n2_6dbi);
+  const n2_85_50 = evaluateLinkBudgetScenario(LINK_BUDGET_PRESETS.n2_85mhz_50km);
+  const n2_85_75 = evaluateLinkBudgetScenario(LINK_BUDGET_PRESETS.n2_85mhz_75km);
+  const n3 = evaluateLinkBudgetScenario(LINK_BUDGET_PRESETS.n3_5ghz);
+  const n7 = evaluateLinkBudgetScenario(LINK_BUDGET_PRESETS.n7_hf_ssb);
+  const amRx = evaluateLinkBudgetScenario(LINK_BUDGET_PRESETS.am_rx_slide);
+
+  const friisN6 = evaluateFriisCascade(FRIIS_PRESETS.n6_cascade.stages);
+  const friisLnaFirst = evaluateFriisCascade(FRIIS_PRESETS.lna_first.stages);
+  const friisMixerFirst = evaluateFriisCascade(FRIIS_PRESETS.mixer_first.stages);
+
+  const diffsDb = [
+    Math.abs(n2Base.fsplDb - 106.42),
+    Math.abs(n2Base.prDbw - -66.42),
+    Math.abs(n2Base.prDbm - -36.42),
+    Math.abs(n2Gain.prDbw - n2Base.prDbw - 12.0),
+    Math.abs(n2_85_50.fsplDb - 105.01),
+    Math.abs(n2_85_75.fsplDb - 108.53),
+    Math.abs(n3.fsplDb - 100.40),
+    Math.abs(n3.prDbm - -48.40),
+    Math.abs(n3.sensitivityMarginDb - 36.60),
+    Math.abs(n7.snrInDb - 20.0),
+    Math.abs(n7.snrOutDb - 5.0),
+    Math.abs(amRx.prDbw - -57.01),
+    Math.abs(amRx.sensitivityMarginDb - 42.99),
+    Math.abs(amRx.noisePowerDbw - -163.98),
+    Math.abs(amRx.snrOutDb - 88.97),
+    Math.abs(friisN6.nfTotalDb - 4.32),
+    Math.abs(friisLnaFirst.nfTotalDb - 4.60),
+    Math.abs(friisMixerFirst.nfTotalDb - 11.08),
+  ];
+  const maxDiffDb = Math.max(...diffsDb);
+
+  const pass =
+    maxDiffDb <= 0.08 &&
+    n3.linkCloses &&
+    !n7.linkCloses &&
+    !n7.meetsSnrReq &&
+    amRx.linkCloses &&
+    LINK_BUDGET_PRESETS.am_rx_slide.noiseBwLabel === 'assumed, not from the slides' &&
+    friisMixerFirst.nfTotalDb > friisLnaFirst.nfTotalDb + 6.0 &&
+    friisLnaFirst.linearVsDbErrorDb > 1.0 &&
+    friisMixerFirst.linearVsDbErrorDb > 1.0 &&
+    n7.channelFeedSnrDb === 5.0;
+
+  return {
+    id: 'Z3',
+    group: 'Z',
+    title: 'Link Budget Workbench (N2, N3, N7, AM Rx Slide) & Friis Reorder (LNA-First vs Mixer-First)',
+    expected:
+      'N2: 106.42/-66.42 dBW (+12 dB @ 6 dBi; 85 MHz 105.01/108.53); N3: -48.40 dBm (36.60 dB margin); N7: 5.0 dB FAIL; AM Rx: -57.01 dBW (+42.99 dB, 10 kHz assumed); Friis: N6 4.32, LNA 4.60 vs Mixer 11.08 dB',
+    actual: `N2: ${n2Base.fsplDb.toFixed(2)}/${n2Base.prDbw.toFixed(2)} dBW (+${(n2Gain.prDbw - n2Base.prDbw).toFixed(1)}, 85M:${n2_85_50.fsplDb.toFixed(2)}/${n2_85_75.fsplDb.toFixed(2)}); N3: ${n3.prDbm.toFixed(2)} dBm (${n3.sensitivityMarginDb.toFixed(2)} dB); N7: ${n7.snrOutDb.toFixed(1)} dB (closes=${n7.linkCloses}); AM: ${amRx.prDbw.toFixed(2)} dBW (SNR=${amRx.snrOutDb.toFixed(2)} dB); Friis: ${friisN6.nfTotalDb.toFixed(2)} / ${friisLnaFirst.nfTotalDb.toFixed(2)} vs ${friisMixerFirst.nfTotalDb.toFixed(2)} dB`,
+    diff: `max err ${maxDiffDb.toFixed(3)} dB`,
+    tolerance: '0.08 dB + link verdicts + assumed label',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/**
+ * Z4 (Extra): Complete AM & FM Receiver Chain (S3-05) — IF 455 kHz / 10.7 MHz,
+ * exact stage-by-stage Friis NF consistency (LNA-first vs Mixer-first), post-detection SNR,
+ * FM 75 us de-emphasis gain, and weak-signal threshold detection.
+ */
+export function runTestZ4(): TheoryCheckRow {
+  const amRes = evaluateReceiverChain(createDefaultReceiverChainParams('am_superhet'));
+  const fmRes = evaluateReceiverChain(createDefaultReceiverChainParams('fm_superhet'));
+
+  // Reorder RF stages to Mixer-First (11.08 dB) on FM chain and check exact Friis drop
+  const mixFirst = FRIIS_PRESETS.mixer_first.stages;
+  const fmMixFirst = evaluateReceiverChain({
+    ...createDefaultReceiverChainParams('fm_superhet'),
+    rfLnaGainDb: mixFirst[0].gainDb,
+    rfLnaNfDb: mixFirst[0].nfDb,
+    mixerGainDb: mixFirst[1].gainDb,
+    mixerNfDb: mixFirst[1].nfDb,
+    ifAmpGainDb: mixFirst[2].gainDb,
+    ifAmpNfDb: mixFirst[2].nfDb,
+  });
+
+  // Weak-signal FM below threshold (noise floor in 180 kHz = -121.43 dBm, NF = 4.60 dB -> -112 dBm gives SNR_pre = 4.8 dB < 10 dB)
+  const fmWeak = evaluateReceiverChain({
+    ...createDefaultReceiverChainParams('fm_superhet'),
+    prAntennaDbm: -112.0,
+  });
+
+  const amFriisConsistencyErr = Math.abs(
+    amRes.snrIfPreTheoryDb - (amRes.snrAntennaInDb - amRes.friis.nfTotalDb),
+  );
+  const fmFriisConsistencyErr = Math.abs(
+    fmRes.snrIfPreTheoryDb - (fmRes.snrAntennaInDb - fmRes.friis.nfTotalDb),
+  );
+  const mixFirstConsistencyErr = Math.abs(
+    fmMixFirst.snrIfPreTheoryDb - (fmMixFirst.snrAntennaInDb - fmMixFirst.friis.nfTotalDb),
+  );
+  const maxFriisErr = Math.max(
+    amFriisConsistencyErr,
+    fmFriisConsistencyErr,
+    mixFirstConsistencyErr,
+  );
+
+  const lnaNfDiff = Math.abs(fmRes.friis.nfTotalDb - 4.60);
+  const mixNfDiff = Math.abs(fmMixFirst.friis.nfTotalDb - 11.08);
+  const deEmphErr = Math.abs(fmRes.deEmphasisGainMeasuredDb - 13.20);
+  const amDetErr = Math.abs(amRes.detectorFomMeasuredDb - amRes.detectorFomTheoryDb);
+  const fmDetErr = Math.abs(fmRes.detectorFomMeasuredDb - fmRes.detectorFomTheoryDb);
+
+  const pass =
+    amRes.stages.length === 6 &&
+    fmRes.stages.length === 6 &&
+    amRes.fIfRealHz === 455_000 &&
+    amRes.fLoRealHz === 1_455_000 &&
+    amRes.fImageRealHz === 1_910_000 &&
+    fmRes.fIfRealHz === 10_700_000 &&
+    fmRes.fLoRealHz === 106_700_000 &&
+    fmRes.fImageRealHz === 117_400_000 &&
+    maxFriisErr < 1e-6 &&
+    lnaNfDiff < 0.05 &&
+    mixNfDiff < 0.05 &&
+    deEmphErr <= 0.4 &&
+    amDetErr <= 0.6 &&
+    fmDetErr <= 0.8 &&
+    !fmRes.belowThresholdWarning &&
+    fmWeak.belowThresholdWarning;
+
+  return {
+    id: 'Z4',
+    group: 'Z',
+    title: 'Complete AM (455 kHz) & FM (10.7 MHz) Receiver Chain Stage SNR & Friis Consistency (S3-05)',
+    expected:
+      'AM IF 455/LO 1455/Im 1910 kHz; FM IF 10.7/LO 106.7/Im 117.4 MHz; SNR_pre = SNR_in - NF_Friis (err <1e-6 dB, LNA 4.60 vs Mixer 11.08 dB); FM 75 us de-emph +13.2 dB; weak FM below-threshold warn',
+    actual: `AM IF=${(amRes.fIfRealHz / 1e3).toFixed(0)}/Im=${(amRes.fImageRealHz / 1e3).toFixed(0)} kHz; FM IF=${(fmRes.fIfRealHz / 1e6).toFixed(1)}/Im=${(fmRes.fImageRealHz / 1e6).toFixed(1)} MHz; NF LNA=${fmRes.friis.nfTotalDb.toFixed(2)} vs Mix=${fmMixFirst.friis.nfTotalDb.toFixed(2)} dB; De-Emph=+${fmRes.deEmphasisGainMeasuredDb.toFixed(2)} dB; weakTh=${fmWeak.belowThresholdWarning}`,
+    diff: `Friis err ${maxFriisErr.toExponential(1)} dB, det err ${Math.max(amDetErr, fmDetErr).toFixed(2)} dB`,
+    tolerance: '1e-6 dB Friis / 0.8 dB sim det',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/**
+ * Z5 (Extra): Scheme Comparison Table, Shannon Capacity, Choose-a-Scheme Helper,
+ * and all 6 Course System Presets (S3-07).
+ */
+export function runTestZ5(): TheoryCheckRow {
+  const comp = buildSchemeComparison(createDefaultSchemeComparisonParams());
+  const byId = Object.fromEntries(comp.rows.map((r) => [r.id, r]));
+
+  const shannonCheck = computeShannonCapacity(10_000, 15); // 10 kHz @ 15 dB (SNR=31.623) -> 50.28 kbps
+  const shannonErrPct = relativeErrorPct(
+    shannonCheck.capacityBps,
+    10_000 * Math.log2(1 + Math.pow(10, 1.5)),
+  );
+
+  // Tight bandwidth B_avail = W = 3 kHz, coherent budget -> SSB must be RECOMMENDED
+  const recs = recommendSchemes({
+    wHz: 3000,
+    availableBwHz: 3000,
+    linkSnrRefDb: 20,
+    requiredPostSnrDb: 18,
+    powerEfficiencyNeed: 'high',
+    complexityBudget: 'coherent_lo',
+  });
+  const ssbRec = recs.find((r) => r.id === 'ssb');
+
+  // Verify exact course numbers on all 6 preset families
+  const mwR13 = getCoursePresetById('mw_am_r13');
+  const mwR2 = getCoursePresetById('mw_am_r2');
+  const air25 = getCoursePresetById('aviation_vhf_25');
+  const air833 = getCoursePresetById('aviation_vhf_833');
+  const hfSsb = getCoursePresetById('hf_ssb_voice');
+  const fmBc = getCoursePresetById('fm_broadcast');
+  const fm125 = getCoursePresetById('two_way_fm_125');
+  const fm25 = getCoursePresetById('two_way_fm_25');
+  const ntsc = getCoursePresetById('ntsc_vsb');
+
+  const fomErrsDb = [
+    Math.abs(byId.am.fomTheoryLinear - 1 / 3),
+    Math.abs(byId.dsb_sc.fomTheoryLinear - 1.0),
+    Math.abs(byId.ssb.fomTheoryLinear - 1.0),
+    Math.abs(byId.fm.fomTheoryLinear - 6.0),
+    Math.abs(byId.pm.fomTheoryLinear - 2.0),
+  ];
+  const maxFomTheoryErr = Math.max(...fomErrsDb);
+  const maxMeasErrDb = Math.max(
+    Math.abs((byId.am.fomMeasuredDb ?? 0) - byId.am.fomTheoryDb),
+    Math.abs((byId.dsb_sc.fomMeasuredDb ?? 0) - byId.dsb_sc.fomTheoryDb),
+    Math.abs((byId.ssb.fomMeasuredDb ?? 0) - byId.ssb.fomTheoryDb),
+    Math.abs((byId.fm.fomMeasuredDb ?? 0) - byId.fm.fomTheoryDb),
+    Math.abs((byId.pm.fomMeasuredDb ?? 0) - byId.pm.fomTheoryDb),
+  );
+
+  const presetsValid =
+    COURSE_SYSTEM_PRESETS.length === 9 &&
+    mwR13.channelBwRealHz === 9000 &&
+    mwR13.ifRealHz === 455_000 &&
+    mwR2.channelBwRealHz === 10000 &&
+    air25.channelBwRealHz === 25000 &&
+    air833.channelBwRealHz === 8330 &&
+    hfSsb.btRealHz === 3000 &&
+    fmBc.channelBwRealHz === 200_000 &&
+    fmBc.dfRealHz === 75_000 &&
+    fmBc.wRealHz === 15_000 &&
+    fmBc.btRealHz === 180_000 &&
+    Math.abs(fmBc.sim.kfHzPerV / fmBc.sim.f1Hz - 5.0) < 1e-6 &&
+    fm125.btRealHz === 11_000 &&
+    fm25.btRealHz === 16_000 &&
+    ntsc.wRealHz === 4_200_000 &&
+    ntsc.channelBwRealHz === 6_000_000 &&
+    ntsc.sim.f1Hz === 4_200 &&
+    ntsc.sim.vsbVestigeHz === 1_250;
+
+  const pass =
+    comp.rows.length === 6 &&
+    maxFomTheoryErr < 1e-9 &&
+    maxMeasErrDb <= 0.6 &&
+    shannonErrPct < 0.001 &&
+    ssbRec?.fit === 'RECOMMENDED' &&
+    presetsValid;
+
+  return {
+    id: 'Z5',
+    group: 'Z',
+    title: 'Scheme Comparison Matrix, Shannon C=B*log2(1+SNR), Helper & 6 Course Presets (S3-07)',
+    expected:
+      '6 schemes (AM 1/3, DSB 1, SSB 1, VSB 1.25W, FM D=2 -> 6.0, PM -> 2.0); C(10k,15dB)=50.28 kbps; SSB recommended for B=W; all 6 course presets exact',
+    actual: `F: AM=${byId.am.fomTheoryLinear.toFixed(3)}, FM=${byId.fm.fomTheoryLinear.toFixed(1)} (meas ${(byId.fm.fomMeasuredLinear ?? 0).toFixed(2)}); C=${(shannonCheck.capacityBps / 1000).toFixed(2)} kbps; SSB fit=${ssbRec?.fit}; FM BC D_sim=${(fmBc.sim.kfHzPerV / fmBc.sim.f1Hz).toFixed(1)}, 2-way=${fm125.btRealHz / 1000}/${fm25.btRealHz / 1000} kHz, NTSC=${ntsc.wRealHz / 1e6}/${ntsc.channelBwRealHz / 1e6} MHz`,
+    diff: `meas F err ${maxMeasErrDb.toFixed(2)} dB, Shannon err ${shannonErrPct.toFixed(4)}%`,
+    tolerance: '0.6 dB sim F / exact course presets',
+    status: pass ? 'PASS' : 'FAIL',
+  };
+}
+
+/**
+ * Z6: Video raster-scan round trip (S3-06):
+ *  - Clean round trip across all 6 schemes (AM, DSB-SC, SSB, VSB, FM, PM) yields high PSNR & r > 0.98
+ *  - Monotonic PSNR decrease as SNR_pre drops (30 -> 18 -> 12 -> 4 dB)
+ *  - Lower PSNR in AM (mu=0.8, envelope) than in FM (D=2.5) at the same low pre-detection SNR
+ *    above FM threshold (SNR_pre = 13 dB).
+ */
+export function runTestZ6(): TheoryCheckRow {
+  const frame = generateTestPatternFrame(0, 24);
+  const cleanCh = createDefaultChannelParams();
+  const baseTx: ModulatorParams = {
+    scheme: 'am',
+    acV: 2.0,
+    fcHz: 60000,
+    amControlMode: 'mu',
+    kaPerV: 0.8,
+    targetMu: 0.8,
+    sqA1: 1,
+    sqA2: 0.1,
+    dsbCarrierLeakageDb: Infinity,
+    ssbSideband: 'usb',
+    ssbMethod: 'hilbert',
+    ssbPhaseErrDeg: 0,
+    ssbGainErrDb: 0,
+    vsbMainSideband: 'usb',
+    vsbVestigeHz: 500,
+    vsbRollOffShape: 'raised_cosine',
+    vsbWithCarrier: false,
+    vsbCarrierScale: 1,
+  };
+  const baseAngle = {
+    scheme: 'fm' as const,
+    acV: 2.0,
+    fcHz: 60000,
+    kfValue: 5000,
+    kfUnit: 'hz_per_v' as const,
+    kpRadPerV: 1.5,
+  };
+  const envRx: DemodulatorParams = {
+    type: 'envelope',
+    rcUs: 160,
+    envelopeAutoRc: true,
+    loPhaseErrDeg: 0,
+    loFreqOffsetHz: 0,
+    incomingCarrierPhaseDeg: 0,
+    squaringInvert180: false,
+    loopNaturalFreqHz: 0,
+  };
+  const cohRx: DemodulatorParams = { ...envRx, type: 'coherent' };
+
+  // 1) Clean round trip across all 6 schemes
+  const schemes: VideoScheme[] = ['am', 'dsb_sc', 'ssb', 'vsb', 'fm', 'pm'];
+  let minCleanPsnr = Infinity;
+  let minCleanCorr = Infinity;
+  for (let idx = 0; idx < schemes.length; idx++) {
+    const sc = schemes[idx];
+    const res = processVideoFrameRaster(frame, {
+      scheme: sc,
+      txParams: { ...baseTx, scheme: sc === 'fm' || sc === 'pm' ? 'am' : sc },
+      angleParams: { ...baseAngle, scheme: sc === 'pm' ? 'pm' : 'fm' },
+      channelParams: cleanCh,
+      rxParams: sc === 'am' ? envRx : cohRx,
+      fmDeviationRatioOverride: 2.5,
+      pmBetaOverride: 1.5,
+      frameIndex: idx,
+    });
+    if (res.metrics.psnrDb < minCleanPsnr) minCleanPsnr = res.metrics.psnrDb;
+    if (res.metrics.correlation < minCleanCorr) minCleanCorr = res.metrics.correlation;
+  }
+
+  // 2) Monotonic PSNR decrease as SNR_pre drops in AM (30 -> 18 -> 12 -> 4 dB)
+  const snrLevels = [30, 18, 12, 4];
+  const amSweepPsnr: number[] = [];
+  for (let i = 0; i < snrLevels.length; i++) {
+    const r = processVideoFrameRaster(frame, {
+      scheme: 'am',
+      txParams: baseTx,
+      angleParams: baseAngle,
+      rxParams: envRx,
+      frameIndex: 10 + i,
+      channelParams: {
+        ...cleanCh,
+        awgnEnabled: true,
+        awgnMode: 'snr_pre',
+        targetSnrPreDb: snrLevels[i],
+      },
+    });
+    amSweepPsnr.push(r.metrics.psnrDb);
+  }
+  const monotonic =
+    amSweepPsnr[0] > amSweepPsnr[1] &&
+    amSweepPsnr[1] > amSweepPsnr[2] &&
+    amSweepPsnr[2] > amSweepPsnr[3];
+
+  // 3) Same low pre-detection SNR above FM threshold (SNR_pre = 13 dB): FM PSNR > AM PSNR
+  const lowSnrCh = {
+    ...cleanCh,
+    awgnEnabled: true,
+    awgnMode: 'snr_pre' as const,
+    targetSnrPreDb: 13,
+  };
+  const amLow = processVideoFrameRaster(frame, {
+    scheme: 'am',
+    txParams: baseTx,
+    angleParams: baseAngle,
+    rxParams: envRx,
+    frameIndex: 25,
+    channelParams: lowSnrCh,
+  });
+  const fmLow = processVideoFrameRaster(frame, {
+    scheme: 'fm',
+    txParams: baseTx,
+    angleParams: baseAngle,
+    rxParams: cohRx,
+    fmDeviationRatioOverride: 2.5,
+    frameIndex: 25,
+    channelParams: lowSnrCh,
+  });
+  const fmAdvantageDb = fmLow.metrics.psnrDb - amLow.metrics.psnrDb;
+
+  const pass =
+    minCleanPsnr >= 26 &&
+    minCleanCorr >= 0.98 &&
+    monotonic &&
+    amSweepPsnr[0] >= 25 &&
+    amSweepPsnr[3] <= 18 &&
+    fmAdvantageDb >= 3.0;
+
+  return {
+    id: 'Z6',
+    group: 'Z',
+    title: 'Video Raster-Scan Round Trip, Monotonic PSNR vs SNR & AM vs FM at 13 dB SNR_pre (S3-06)',
+    expected:
+      'All 6 schemes clean PSNR >= 26 dB (r >= 0.98); AM PSNR strictly decreases 30>18>12>4 dB; at 13 dB SNR_pre (above FM threshold), FM PSNR exceeds AM PSNR by >= 3 dB',
+    actual: `Clean min PSNR=${minCleanPsnr.toFixed(1)} dB (r=${minCleanCorr.toFixed(3)}); AM sweep 30/18/12/4 dB -> ${amSweepPsnr.map((v) => v.toFixed(1)).join('/')} dB; @13 dB SNR_pre: AM ${amLow.metrics.psnrDb.toFixed(1)} dB vs FM ${fmLow.metrics.psnrDb.toFixed(1)} dB (+${fmAdvantageDb.toFixed(1)} dB)`,
+    diff: `monotonic=${monotonic ? 'yes' : 'no'}, FM-AM @13 dB = +${fmAdvantageDb.toFixed(1)} dB`,
+    tolerance: 'clean >=26 dB, monotonic, FM-AM >=3 dB',
+    status: pass ? 'PASS' : 'FAIL',
+    methodNote:
+      '96x72 grayscale frame rasterized to 6912-pixel 1-D baseband signal, passed through complex-baseband modulator + calibrated AWGN + demodulator, rebuilt to 96x72.',
+  };
+}
+
+/** Run all Theory Check tests implemented through Step 3 Chunk 5 (66 vectors: all 50 official course vectors F1-F11, A1-A17, B1-B10, N1-N12 + 16 extras X1-X5, Y1-Y5, Z1-Z6). */
 export function runImplementedTheoryChecks(): TheoryCheckRow[] {
   return [
     runTestF1(),
@@ -3082,7 +3755,6 @@ export function runImplementedTheoryChecks(): TheoryCheckRow[] {
     runTestA8(),
     runTestA9(),
     runTestA10(),
-    runTestA10b(),
     runTestA11(),
     runTestA12(),
     runTestA13(),
@@ -3107,15 +3779,26 @@ export function runImplementedTheoryChecks(): TheoryCheckRow[] {
     runTestN5(),
     runTestN6(),
     runTestN7(),
+    runTestN8(),
     runTestN9(),
+    runTestN10(),
+    runTestN11(),
+    runTestN12(),
     runTestX1(),
     runTestX2(),
     runTestX3(),
     runTestX4(),
+    runTestX5(),
     runTestY1(),
     runTestY2(),
     runTestY3(),
     runTestY4(),
     runTestY5(),
+    runTestZ1(),
+    runTestZ2(),
+    runTestZ3(),
+    runTestZ4(),
+    runTestZ5(),
+    runTestZ6(),
   ];
 }

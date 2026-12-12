@@ -1,28 +1,132 @@
 /**
- * Minimal runtime Theory Check tab: runs all implemented pure /src/dsp runners
- * directly in the browser, displaying expected, measured/computed, difference, and PASS/FAIL.
- * New runners are picked up automatically from runImplementedTheoryChecks() as each chunk lands.
+ * Step 3 Chunk 6 (S3-08): Master Theory Check Tab
+ *
+ * - Master Table of EXACTLY the 50 official course vectors (F1-F11, A1-A17, B1-B10, N1-N12)
+ *   showing ID, Test Vector, Expected, Measured / Computed, Difference, Tolerance, and PASS/FAIL.
+ * - Separate Extra Simulation & Integration Checks section (X1-X5, Y1-Y5, Z1-Z6 = 16 checks).
+ * - Export JSON and Export CSV buttons downloading all 66 results cleanly.
+ * - Course Calculators sub-view preserved intact.
  */
 
-import { useEffect, useState } from 'react';
-import { Calculator, Play } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Calculator, Download, Play } from 'lucide-react';
 import { runImplementedTheoryChecks } from '../dsp/theoryChecks';
 import type { TheoryCheckRow } from '../dsp/types';
 import { CalculatorsPanel } from './CalculatorsPanel';
 
-type GroupFilter = 'ALL' | 'F' | 'A' | 'B' | 'N' | 'X' | 'Y';
+type CourseGroupFilter = 'ALL' | 'F' | 'A' | 'B' | 'N';
+type ExtraGroupFilter = 'ALL' | 'X' | 'Y' | 'Z';
 type SubView = 'checks' | 'calculators';
+
+const COURSE_GROUPS = new Set(['F', 'A', 'B', 'N']);
+const EXTRA_GROUPS = new Set(['X', 'Y', 'Z']);
+
+function csvEscape(value: string): string {
+  const s = value.replace(/\r?\n/g, ' ');
+  if (/[",]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function triggerFileDownload(content: string, filename: string, mimeType: string): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function CheckTable({
+  rows,
+  isRunning,
+  testId,
+}: {
+  rows: TheoryCheckRow[];
+  isRunning: boolean;
+  testId: string;
+}) {
+  return (
+    <div className="overflow-x-auto">
+      <table data-testid={testId} className="w-full text-left border-collapse text-xs">
+        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+          <tr>
+            <th className="py-2.5 px-3 font-semibold w-14">ID</th>
+            <th className="py-2.5 px-3 font-semibold">Test Vector</th>
+            <th className="py-2.5 px-3 font-semibold">Expected</th>
+            <th className="py-2.5 px-3 font-semibold">Measured / Computed</th>
+            <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Difference</th>
+            <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Tolerance</th>
+            <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Status</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-100">
+          {rows.map((row) => (
+            <tr key={row.id} className="align-top hover:bg-slate-50/60">
+              <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                {row.id}
+              </td>
+              <td className="py-2.5 px-3 text-slate-900">
+                <div className="font-medium">{row.title}</div>
+                {row.methodNote && (
+                  <div className="text-[11px] text-slate-500 mt-0.5">{row.methodNote}</div>
+                )}
+              </td>
+              <td className="py-2.5 px-3 font-mono tabular-nums text-slate-700">
+                {row.expected}
+              </td>
+              <td className="py-2.5 px-3 font-mono tabular-nums text-slate-900">
+                {row.actual}
+              </td>
+              <td className="py-2.5 px-3 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                {row.diff}
+              </td>
+              <td className="py-2.5 px-3 font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                {row.tolerance}
+              </td>
+              <td className="py-2.5 px-3 font-mono font-semibold text-right whitespace-nowrap">
+                <span
+                  className={
+                    row.status === 'PASS'
+                      ? 'text-emerald-700'
+                      : row.status === 'FAIL'
+                        ? 'text-red-700'
+                        : 'text-slate-500'
+                  }
+                >
+                  {row.status}
+                </span>
+              </td>
+            </tr>
+          ))}
+          {rows.length === 0 && (
+            <tr>
+              <td colSpan={7} className="py-8 text-center text-slate-500">
+                {isRunning ? 'Executing Theory Check runners...' : 'No checks in this group.'}
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
 export function TheoryCheckTab() {
   const [subView, setSubView] = useState<SubView>('checks');
   const [rows, setRows] = useState<TheoryCheckRow[]>([]);
-  const [groupFilter, setGroupFilter] = useState<GroupFilter>('ALL');
+  const [courseFilter, setCourseFilter] = useState<CourseGroupFilter>('ALL');
+  const [extraFilter, setExtraFilter] = useState<ExtraGroupFilter>('ALL');
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   const executeAll = () => {
     setIsRunning(true);
-    // Yield one frame so the button reflects running state cleanly
     window.setTimeout(() => {
       const t0 = performance.now();
       const results = runImplementedTheoryChecks();
@@ -37,29 +141,126 @@ export function TheoryCheckTab() {
     executeAll();
   }, []);
 
-  const visibleRows =
-    groupFilter === 'ALL' ? rows : rows.filter((r) => r.group === groupFilter);
+  const courseRows = useMemo(
+    () => rows.filter((r) => COURSE_GROUPS.has(r.group)),
+    [rows],
+  );
+  const extraRows = useMemo(
+    () => rows.filter((r) => EXTRA_GROUPS.has(r.group)),
+    [rows],
+  );
 
-  const passCount = rows.filter((r) => r.status === 'PASS').length;
-  const failCount = rows.filter((r) => r.status === 'FAIL').length;
+  const visibleCourseRows =
+    courseFilter === 'ALL' ? courseRows : courseRows.filter((r) => r.group === courseFilter);
+  const visibleExtraRows =
+    extraFilter === 'ALL' ? extraRows : extraRows.filter((r) => r.group === extraFilter);
+
+  const totalPassCount = rows.filter((r) => r.status === 'PASS').length;
+  const totalFailCount = rows.filter((r) => r.status === 'FAIL').length;
+  const coursePassCount = courseRows.filter((r) => r.status === 'PASS').length;
+  const extraPassCount = extraRows.filter((r) => r.status === 'PASS').length;
+
+  const handleExportJson = () => {
+    if (rows.length === 0) return;
+    const payload = {
+      suite: 'ECEG-3174 Communication Systems Simulator Theory Check Suite',
+      exportedAtIso: new Date().toISOString(),
+      executionTimeMs: elapsedMs !== null ? Number(elapsedMs.toFixed(1)) : null,
+      summary: {
+        totalChecks: rows.length,
+        totalPass: totalPassCount,
+        totalFail: totalFailCount,
+        courseVectorsTotal: courseRows.length,
+        courseVectorsPass: coursePassCount,
+        extraChecksTotal: extraRows.length,
+        extraChecksPass: extraPassCount,
+      },
+      courseVectors: courseRows,
+      extraChecks: extraRows,
+    };
+    triggerFileDownload(
+      JSON.stringify(payload, null, 2),
+      'eceg3174-theory-checks.json',
+      'application/json;charset=utf-8',
+    );
+    setExportNotice(`Exported ${rows.length} checks to eceg3174-theory-checks.json`);
+  };
+
+  const handleExportCsv = () => {
+    if (rows.length === 0) return;
+    const header = [
+      'section',
+      'id',
+      'group',
+      'title',
+      'expected',
+      'actual',
+      'diff',
+      'tolerance',
+      'status',
+      'methodNote',
+    ].join(',');
+    const lines = [
+      header,
+      ...courseRows.map((r) =>
+        [
+          'course',
+          r.id,
+          r.group,
+          r.title,
+          r.expected,
+          r.actual,
+          r.diff,
+          r.tolerance,
+          r.status,
+          r.methodNote ?? '',
+        ]
+          .map(csvEscape)
+          .join(','),
+      ),
+      ...extraRows.map((r) =>
+        [
+          'extra',
+          r.id,
+          r.group,
+          r.title,
+          r.expected,
+          r.actual,
+          r.diff,
+          r.tolerance,
+          r.status,
+          r.methodNote ?? '',
+        ]
+          .map(csvEscape)
+          .join(','),
+      ),
+    ];
+    triggerFileDownload(
+      lines.join('\n'),
+      'eceg3174-theory-checks.csv',
+      'text/csv;charset=utf-8',
+    );
+    setExportNotice(`Exported ${rows.length} checks to eceg3174-theory-checks.csv`);
+  };
 
   return (
     <section className="space-y-4">
+      {/* Top Toolbar */}
       <div className="bg-white border border-slate-200 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-base font-semibold text-slate-900">
             {subView === 'checks'
-              ? 'Theory Check Suite (Live Browser Execution)'
+              ? 'Master Theory Check Suite (Live Browser Execution)'
               : 'Course Calculators (Noise, Link Budget, Friis, Antenna, Tolerances)'}
           </h1>
           <p className="text-xs text-slate-600">
             {subView === 'checks'
-              ? 'Executes all 56 pure /src/dsp checks in-browser (41 Step 1 checks F/A/N/X + Step 2 checks B1-B10 & Y1-Y5).'
+              ? 'Master Table of all 50 official course vectors (F1-F11, A1-A17, B1-B10, N1-N12) plus 16 extra simulation checks (X1-X5, Y1-Y5, Z1-Z6).'
               : 'Interactive ECEG-3174 Chapter 1-4 formulas backed by the same verified /src/dsp functions.'}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex items-center border border-slate-200 rounded-md p-0.5 bg-slate-50 text-xs">
             <button
               type="button"
@@ -70,7 +271,7 @@ export function TheoryCheckTab() {
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Theory Checks ({rows.length || 56})
+              Theory Checks ({rows.length || 66})
             </button>
             <button
               type="button"
@@ -89,12 +290,15 @@ export function TheoryCheckTab() {
           {subView === 'checks' && (
             <>
               {rows.length > 0 && (
-                <div className="text-xs font-mono tabular-nums text-slate-700">
-                  <span className="text-emerald-700 font-semibold">{passCount} PASS</span>
-                  {failCount > 0 && (
+                <div
+                  data-testid="theory-summary-counts"
+                  className="text-xs font-mono tabular-nums text-slate-700"
+                >
+                  <span className="text-emerald-700 font-semibold">{totalPassCount} PASS</span>
+                  {totalFailCount > 0 && (
                     <>
                       {' '}
-                      · <span className="text-red-700 font-semibold">{failCount} FAIL</span>
+                      · <span className="text-red-700 font-semibold">{totalFailCount} FAIL</span>
                     </>
                   )}{' '}
                   · {rows.length} total
@@ -102,22 +306,27 @@ export function TheoryCheckTab() {
                 </div>
               )}
 
-              <div className="flex items-center border border-slate-200 rounded-md p-0.5 bg-slate-50 text-xs">
-                {(['ALL', 'F', 'A', 'B', 'N', 'X', 'Y'] as GroupFilter[]).map((g) => (
-                  <button
-                    key={g}
-                    type="button"
-                    onClick={() => setGroupFilter(g)}
-                    className={`px-2.5 py-1 rounded font-mono font-medium transition-colors ${
-                      groupFilter === g
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {g === 'ALL' ? 'All' : `Group ${g}`}
-                  </button>
-                ))}
-              </div>
+              <button
+                type="button"
+                data-testid="export-theory-json-btn"
+                onClick={handleExportJson}
+                disabled={isRunning || rows.length === 0}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-50 transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Export JSON</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="export-theory-csv-btn"
+                onClick={handleExportCsv}
+                disabled={isRunning || rows.length === 0}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-50 transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Export CSV</span>
+              </button>
 
               <button
                 type="button"
@@ -133,193 +342,119 @@ export function TheoryCheckTab() {
         </div>
       </div>
 
+      {exportNotice && subView === 'checks' && (
+        <div
+          data-testid="export-theory-notice"
+          className="text-xs font-mono text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-3 py-1.5 flex items-center justify-between"
+        >
+          <span>{exportNotice}</span>
+          <button
+            type="button"
+            onClick={() => setExportNotice(null)}
+            className="text-emerald-700 hover:text-emerald-900 underline font-sans"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {subView === 'calculators' ? (
         <CalculatorsPanel />
       ) : (
-        <div className="space-y-4">
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                  <tr>
-                    <th className="py-2.5 px-3 font-semibold w-14">ID</th>
-                    <th className="py-2.5 px-3 font-semibold">Test Vector</th>
-                    <th className="py-2.5 px-3 font-semibold">Expected</th>
-                    <th className="py-2.5 px-3 font-semibold">Measured / Computed</th>
-                    <th className="py-2.5 px-3 font-semibold whitespace-nowrap">Difference</th>
-                    <th className="py-2.5 px-3 font-semibold text-right whitespace-nowrap">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {visibleRows.map((row) => (
-                    <tr key={row.id} className="align-top hover:bg-slate-50/60">
-                      <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
-                        {row.id}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-900">
-                        <div className="font-medium">{row.title}</div>
-                        {row.methodNote && (
-                          <div className="text-[11px] text-slate-500 mt-0.5">{row.methodNote}</div>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono tabular-nums text-slate-700">
-                        {row.expected}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono tabular-nums text-slate-900">
-                        {row.actual}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                        <div>{row.diff}</div>
-                        <div className="text-[10px] text-slate-400 font-sans">tol: {row.tolerance}</div>
-                      </td>
-                      <td className="py-2.5 px-3 font-mono font-semibold text-right whitespace-nowrap">
-                        <span
-                          className={
-                            row.status === 'PASS'
-                              ? 'text-emerald-700'
-                              : row.status === 'FAIL'
-                                ? 'text-red-700'
-                                : 'text-slate-500'
-                          }
-                        >
-                          {row.status}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                  {visibleRows.length === 0 && (
-                    <tr>
-                      <td colSpan={6} className="py-8 text-center text-slate-500">
-                        {isRunning ? 'Executing Theory Check runners...' : 'No checks in this group.'}
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* Explicit Step 3 Deferred Roadmap (S2-11) */}
+        <div className="space-y-5">
+          {/* Master Table: Exactly 50 Official Course Vectors (F1-F11, A1-A17, B1-B10, N1-N12) */}
           <div
-            data-testid="deferred-step3-section"
+            data-testid="master-course-section"
             className="bg-white border border-slate-200 rounded-lg overflow-hidden"
           >
-            <div className="px-4 py-2.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-sm font-semibold text-slate-900">
-                  Deferred to Step 3 (Explicit Scope Boundary)
+                  Master Course Verification Table (50 Official Course Vectors)
                 </h2>
                 <p className="text-xs text-slate-600">
-                  Items intentionally deferred from Step 1 and Step 2 to be delivered in Step 3.
+                  Groups F (11), A (17), B (10), and N (12) computed live from pure /src/dsp modules.
                 </p>
               </div>
-              <span className="text-xs font-mono font-semibold text-slate-600">
-                13 items · DEFERRED (Step 3)
-              </span>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead className="bg-slate-50/70 border-b border-slate-200 text-slate-600">
-                  <tr>
-                    <th className="py-2 px-3 font-semibold w-28">Item / ID</th>
-                    <th className="py-2 px-3 font-semibold w-40">Category</th>
-                    <th className="py-2 px-3 font-semibold">Deferred Step 3 Scope</th>
-                    <th className="py-2 px-3 font-semibold text-right w-32">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {DEFERRED_STEP3_ITEMS.map((item) => (
-                    <tr key={item.id} className="hover:bg-slate-50/50">
-                      <td className="py-2 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
-                        {item.id}
-                      </td>
-                      <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
-                        {item.category}
-                      </td>
-                      <td className="py-2 px-3 text-slate-600">{item.description}</td>
-                      <td className="py-2 px-3 font-mono font-semibold text-right text-amber-700 whitespace-nowrap">
-                        DEFERRED
-                      </td>
-                    </tr>
+              <div className="flex flex-wrap items-center gap-3">
+                <span
+                  data-testid="master-course-count"
+                  className="text-xs font-mono font-semibold text-emerald-700"
+                >
+                  {coursePassCount} / {courseRows.length || 50} PASS
+                </span>
+                <div className="flex items-center border border-slate-200 rounded-md p-0.5 bg-white text-xs">
+                  {(['ALL', 'F', 'A', 'B', 'N'] as CourseGroupFilter[]).map((g) => (
+                    <button
+                      key={g}
+                      type="button"
+                      onClick={() => setCourseFilter(g)}
+                      className={`px-2.5 py-1 rounded font-mono font-medium transition-colors ${
+                        courseFilter === g
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {g === 'ALL' ? 'All 50' : `Group ${g}`}
+                    </button>
                   ))}
-                </tbody>
-              </table>
+                </div>
+              </div>
             </div>
+            <CheckTable
+              rows={visibleCourseRows}
+              isRunning={isRunning}
+              testId="master-course-table"
+            />
+          </div>
+
+          {/* Separate Section: 16 Extra Simulation & Integration Checks (X1-X5, Y1-Y5, Z1-Z6) */}
+          <div
+            data-testid="extra-checks-section"
+            className="bg-white border border-slate-200 rounded-lg overflow-hidden"
+          >
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Extra Simulation &amp; Integration Checks (16 Additional Vectors)
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Step 1 AWGN &amp; carrier-recovery checks (X1-X5), Step 2 angle modulation/demodulation checks (Y1-Y5), and Step 3 systems/video checks (Z1-Z6).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <span
+                  data-testid="extra-checks-count"
+                  className="text-xs font-mono font-semibold text-emerald-700"
+                >
+                  {extraPassCount} / {extraRows.length || 16} PASS
+                </span>
+                <div className="flex items-center border border-slate-200 rounded-md p-0.5 bg-white text-xs">
+                  {(['ALL', 'X', 'Y', 'Z'] as ExtraGroupFilter[]).map((g) => (
+                    <button
+                      key={g}
+                      type="button"
+                      onClick={() => setExtraFilter(g)}
+                      className={`px-2.5 py-1 rounded font-mono font-medium transition-colors ${
+                        extraFilter === g
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {g === 'ALL' ? 'All 16' : `Group ${g}`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <CheckTable
+              rows={visibleExtraRows}
+              isRunning={isRunning}
+              testId="extra-checks-table"
+            />
           </div>
         </div>
       )}
     </section>
   );
 }
-
-const DEFERRED_STEP3_ITEMS: Array<{
-  id: string;
-  category: string;
-  description: string;
-}> = [
-  {
-    id: 'N8',
-    category: 'Theory Vector',
-    description: 'FM/PM post-detection noise performance and wideband SNR gain numerical vector.',
-  },
-  {
-    id: 'N10',
-    category: 'Theory Vector',
-    description: 'FM wideband improvement factor (1.5 beta^2 / 3 D^2) vs AM/DSB-SC/SSB vector.',
-  },
-  {
-    id: 'N11',
-    category: 'Theory Vector',
-    description: 'FM threshold effect (CNR knee ~10-13 dB) and click-noise breakdown verification vector.',
-  },
-  {
-    id: 'N12',
-    category: 'Theory Vector',
-    description: 'Pre-emphasis and de-emphasis (75 us / 50 us) audio SNR improvement numerical vector.',
-  },
-  {
-    id: 'FM Threshold Sweep',
-    category: 'Noise & SNR Lab',
-    description: 'Interactive SNR_out vs CNR sweep curves comparing AM, DSB-SC, SSB, and FM across threshold.',
-  },
-  {
-    id: 'Pre-/De-Emphasis',
-    category: 'FM Noise Lab',
-    description: 'Interactive 75 us (US) and 50 us (EU) RC emphasis filters with transfer curves and SNR gain.',
-  },
-  {
-    id: 'Link Budget UI',
-    category: 'System Design',
-    description: 'Dedicated end-to-end RF link budget workbench (Pt, Gt, Gr, FSPL, losses, NF, sensitivity, fade margin).',
-  },
-  {
-    id: 'FM Noise Views',
-    category: 'FM Noise Lab',
-    description: 'Parabolic FM output noise PSD (S_no(f) proportional to f^2) vs flat AM/DSB noise PSD plots.',
-  },
-  {
-    id: 'Receiver Chain View',
-    category: 'System View',
-    description: 'Complete stage-by-stage receiver chain inspector (RF -> IF -> Limiter -> Demod -> De-emphasis -> Audio).',
-  },
-  {
-    id: 'S3-06 Video',
-    category: 'Media Pipeline',
-    description: 'Video frame rasterization, scanline modulation/channel transmission, and frame reconstruction.',
-  },
-  {
-    id: 'Scheme Comparison',
-    category: 'Capstone Matrix',
-    description: 'Side-by-side comparison of bandwidth, power efficiency, figure of merit F, and complexity across all schemes.',
-  },
-  {
-    id: 'Presets',
-    category: 'Course Scenarios',
-    description: 'Curated one-click ECEG-3174 lecture and exam scenario presets spanning Chapters 1-4.',
-  },
-  {
-    id: 'Deployment Link',
-    category: 'Release & Ops',
-    description: 'Public production deployment URL and final Step 3 release verification.',
-  },
-];

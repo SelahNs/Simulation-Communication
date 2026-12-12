@@ -19,7 +19,7 @@ export type SignalType =
 
 export type WindowType = 'rect' | 'hann' | 'hamming' | 'blackman';
 
-export type WorkspaceTab = 'modulation' | 'transforms' | 'tuner' | 'theory';
+export type WorkspaceTab = 'modulation' | 'transforms' | 'tuner' | 'noise_systems' | 'theory';
 
 export type SimulationMode = 'passband' | 'baseband';
 
@@ -130,7 +130,7 @@ export type TestStatus = 'PASS' | 'FAIL' | 'NOT EXECUTED' | 'DEFERRED';
 
 export interface TheoryCheckRow {
   id: string;
-  group: 'F' | 'A' | 'B' | 'N' | 'X' | 'Y';
+  group: 'F' | 'A' | 'B' | 'N' | 'X' | 'Y' | 'Z';
   title: string;
   expected: string;
   actual: string;
@@ -155,4 +155,5 @@ export interface UploadedVideoData {
   widthPx: number;
   heightPx: number;
   objectUrl: string;
+  file?: File;
 }

@@ -150,6 +150,7 @@ export function InputPanel({
         widthPx: probeVideo.videoWidth,
         heightPx: probeVideo.videoHeight,
         objectUrl: probeUrl,
+        file,
       });
     };
 

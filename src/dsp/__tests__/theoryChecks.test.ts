@@ -294,9 +294,17 @@ test('S2-10: full-clip complex-baseband audio chain across all 6 schemes (AM, DS
   assert.ok(fmNoisy.snrOutMeasuredDb !== null && fmNoisy.snrOutMeasuredDb > 12, `FM noisy SNR_out=${fmNoisy.snrOutMeasuredDb}`);
 });
 
-test('Theory Check vectors implemented through Step 2 Complete (56 checks: F1-F11, A1-A17 + A10b, B1-B10, N1-N7, N9, X1-X4, Y1-Y5)', () => {
+test('Theory Check vectors implemented through Step 3 Chunk 5 (66 checks: all 50 course vectors F1-F11, A1-A17, B1-B10, N1-N12 + 16 extras X1-X5, Y1-Y5, Z1-Z6)', () => {
   const rows = runImplementedTheoryChecks();
-  assert.equal(rows.length, 56);
+  assert.equal(rows.length, 66);
+  const courseCount = rows.filter((r) => ['F', 'A', 'B', 'N'].includes(r.group)).length;
+  const extraCount = rows.filter((r) => ['X', 'Y', 'Z'].includes(r.group)).length;
+  assert.equal(courseCount, 50, 'Course table must contain exactly 50 official vectors');
+  assert.equal(extraCount, 16, 'Extra checks must contain X1-X5, Y1-Y5, Z1-Z6');
+  for (const id of ['N8', 'N10', 'N11', 'N12', 'X5', 'Z1', 'Z2', 'Z3', 'Z4', 'Z5', 'Z6']) {
+    assert.ok(rows.some((r) => r.id === id), `${id} must be present`);
+  }
+  assert.ok(!rows.some((r) => r.id === 'A10b'), 'A10b must remain renamed to X5');
   for (const row of rows) {
     console.log(
       `[THEORY] ${row.id} | ${row.status} | expected: ${row.expected} | actual: ${row.actual} | diff: ${row.diff}`,

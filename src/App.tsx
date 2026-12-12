@@ -55,6 +55,7 @@ import {
   demodulatePmChain,
   demodulateSlopeDiscriminator,
 } from './dsp/angleDemodulators';
+import type { CourseSystemPreset } from './dsp/schemeComparison';
 import {
   AngleRxSidebarCard,
   createDefaultLiveAngleRxParams,
@@ -66,6 +67,7 @@ import { BlockDiagram, type ChainStage } from './components/BlockDiagram';
 import { ChannelPanel } from './components/ChannelPanel';
 import { HelpModal } from './components/HelpModal';
 import { InputPanel } from './components/InputPanel';
+import { NoiseSystemsLabTab } from './components/NoiseSystemsLabTab';
 import { PhasorPlot } from './components/PhasorPlot';
 import { PlotCanvas, type PlotMarker, type PlotSeries } from './components/PlotCanvas';
 import { RxPanel } from './components/RxPanel';
@@ -74,6 +76,7 @@ import { TopBar } from './components/TopBar';
 import { TransformsLab } from './components/TransformsLab';
 import { TunerLabTab } from './components/TunerLabTab';
 import { TxPanel, type UnifiedTxScheme } from './components/TxPanel';
+import { VideoReconstructionPanel } from './components/VideoReconstructionPanel';
 import { WarnBanner } from './components/WarnBanner';
 import { WaterfallCanvas } from './components/WaterfallCanvas';
 import { createDefaultInputParams, evaluateInputWarnings } from './state/simDefaults';
@@ -307,6 +310,8 @@ export default function App() {
   const [audioData, setAudioData] = useState<UploadedAudioData | null>(null);
   const [videoData, setVideoData] = useState<UploadedVideoData | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [lastFedChannelNote, setLastFedChannelNote] = useState<string | null>(null);
+  const [lastLoadedPresetNote, setLastLoadedPresetNote] = useState<string | null>(null);
   const [resetNonce, setResetNonce] = useState<number>(0);
   const [playingSource, setPlayingSource] = useState<'none' | 'orig' | 'rec'>('none');
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -725,6 +730,85 @@ export default function App() {
     setChannelParams((prev) => ({ ...prev, ...patch }));
   };
 
+  const handleFeedSnrToChannel = (snrDb: number, sourceLabel: string) => {
+    const clamped = Math.max(-15, Math.min(60, Number(snrDb.toFixed(1))));
+    setChannelParams((prev) => ({
+      ...prev,
+      awgnEnabled: true,
+      awgnMode: 'snr_pre',
+      targetSnrPreDb: clamped,
+    }));
+    setLastFedChannelNote(
+      `Modulation Lab channel AWGN enabled at SNR_pre = ${clamped.toFixed(1)} dB (from ${sourceLabel}).`,
+    );
+  };
+
+  const handleLoadCoursePreset = (preset: CourseSystemPreset) => {
+    const s = preset.sim;
+    setInputParams((prev) => ({
+      ...prev,
+      signalType: 'sine',
+      f1Hz: s.f1Hz,
+      ampV: s.ampV,
+      dcOffsetV: 0,
+      fcHz: s.fcHz,
+      spectrumScale: 'linear',
+    }));
+    setRealWorldFcHz(s.realWorldFcLabel);
+    setActiveTxScheme(preset.scheme);
+    if (preset.scheme === 'fm' || preset.scheme === 'pm') {
+      setAngleParams((prev) => ({
+        ...prev,
+        scheme: preset.scheme === 'pm' ? 'pm' : 'fm',
+        acV: s.acV,
+        fcHz: s.fcHz,
+        kfValue: kfFromHzPerV(s.kfHzPerV, prev.kfUnit),
+        kpRadPerV: s.kpRadPerV,
+      }));
+      setTxParams((prev) => ({ ...prev, acV: s.acV, fcHz: s.fcHz }));
+      setAngleRxParams((prev) => ({
+        ...prev,
+        mode: s.angleRxMode,
+        pllKvHzPerV: s.kfHzPerV,
+        pllLoopBwHz: Math.max(4000, s.kfHzPerV * 1.5),
+      }));
+    } else {
+      const linearScheme: ModScheme = preset.scheme;
+      setTxParams((prev) => ({
+        ...prev,
+        scheme: linearScheme,
+        acV: s.acV,
+        fcHz: s.fcHz,
+        amControlMode: 'mu',
+        targetMu: s.amMu,
+        kaPerV: s.amMu,
+        ssbSideband: s.ssbSideband,
+        ssbMethod: 'hilbert',
+        ssbPhaseErrDeg: 0,
+        ssbGainErrDb: 0,
+        vsbMainSideband: 'usb',
+        vsbVestigeHz: s.vsbVestigeHz,
+        vsbRollOffShape: 'raised_cosine',
+        vsbWithCarrier: false,
+      }));
+      setAngleParams((prev) => ({ ...prev, acV: s.acV, fcHz: s.fcHz }));
+      setRxParams((prev) => ({
+        ...prev,
+        type: s.rxType,
+        envelopeAutoRc: true,
+        loPhaseErrDeg: 0,
+        loFreqOffsetHz: 0,
+      }));
+    }
+    setSpectrumView('modulated');
+    setZoomAroundFc(true);
+    setActiveStage('tx');
+    setActiveTab('modulation');
+    setLastLoadedPresetNote(
+      `Loaded ${preset.title} (${preset.variantLabel}) — ${s.realWorldFcLabel} (sim fc = ${(s.fcHz / 1000).toFixed(2)} kHz, 1/${preset.carrierScaleFactor}x).`,
+    );
+  };
+
   const handlePresetN7Dsb = () => {
     setActiveTxScheme('dsb_sc');
     setInputParams((prev) => ({
@@ -908,6 +992,8 @@ export default function App() {
     setAudioData(null);
     setVideoData(null);
     setMediaError(null);
+    setLastFedChannelNote(null);
+    setLastLoadedPresetNote(null);
     setActiveStage('tx');
     setResetNonce((n) => n + 1);
   };
@@ -3960,11 +4046,19 @@ export default function App() {
                       </div>
                     )}
                   </>
+                ) : effectiveParams.signalType === 'video' ? (
+                  <VideoReconstructionPanel
+                    videoData={videoData}
+                    activeTxScheme={activeTxScheme}
+                    txParams={txParams}
+                    angleParams={angleParams}
+                    channelParams={channelParams}
+                    rxParams={rxParams}
+                    angleRxParams={angleRxParams}
+                  />
                 ) : (
                   <div className="bg-white border border-slate-200 rounded-lg p-8 text-center text-sm text-slate-600">
-                    {effectiveParams.signalType === 'audio'
-                      ? 'Upload an audio file in Section 1 to view its time-domain waveform and spectrum.'
-                      : 'Upload a video clip (<= 30 s) in Section 1 to verify duration validation and preview original playback.'}
+                    Upload an audio file in Section 1 to view its time-domain waveform and spectrum.
                   </div>
                 )}
               </section>
@@ -3975,6 +4069,20 @@ export default function App() {
         {activeTab === 'transforms' && <TransformsLab key={resetNonce} />}
 
         {activeTab === 'tuner' && <TunerLabTab key={resetNonce} />}
+
+        {activeTab === 'noise_systems' && (
+          <NoiseSystemsLabTab
+            key={resetNonce}
+            onFeedSnrToChannel={handleFeedSnrToChannel}
+            onJumpToModulationLab={() => {
+              setActiveTab('modulation');
+              setActiveStage('channel');
+            }}
+            lastFedChannelNote={lastFedChannelNote}
+            onLoadCoursePreset={handleLoadCoursePreset}
+            lastLoadedPresetNote={lastLoadedPresetNote}
+          />
+        )}
 
         {activeTab === 'theory' && <TheoryCheckTab />}
       </main>
